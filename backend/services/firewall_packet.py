@@ -173,7 +173,8 @@ class DynamicPathBuilder:
         index=self.analysis.indexes[context.firewall]
         refs=index.interface_rules.get(endpoint.owner['interface'],set())
         started=time.perf_counter()
-        ids=refs & index.rules('Source',context.source,context.source_fqdn) & index.service_index.find(context.protocol,context.port,context.protocol_number)
+        ids=refs & index.rules('Source',context.source,context.source_fqdn)
+        ids &= index.service_index.find(context.protocol,context.port,context.protocol_number)
         self.analysis.metrics['object_index_lookup_ms']+=(time.perf_counter()-started)*1000
         self.analysis._candidate_rules.update((id(self.analysis.snapshots[context.firewall]),i) for i in ids)
         self.analysis.metrics['candidate_rule_count']=len(self.analysis._candidate_rules)
@@ -181,7 +182,7 @@ class DynamicPathBuilder:
         zones={zone for row in rows for zone in row.get('Destination Zone','').splitlines() if zone and zone.casefold() not in {'local','any','all','*'}}
         matches=[]
         for zone in sorted(zones):
-            policy,status,reason=decide_policy(rows,context.source,context.destination,context.protocol,context.port,
+            policy,status,reason=self.analysis.decide_policy(rows,context.source,context.destination,context.protocol,context.port,
                 context.ingress_zone,zone,context.protocol_number,context.source_fqdn,context.destination_fqdn)
             if policy.get('matchedRule') or policy.get('unresolvedRules'):matches.append((policy,status,reason,zone))
         if not matches:return None
@@ -269,7 +270,7 @@ class DynamicPathBuilder:
             return None
         rows = self.analysis.policy_candidates(snapshot,context.source,context.destination,context.source_fqdn,context.destination_fqdn,context.protocol,context.port,context.protocol_number,context.hop_destination if context.applied_dnat else None)
         validation_started=time.perf_counter()
-        policy, status, reason = decide_policy(rows, context.source, context.destination, context.protocol, context.port,
+        policy, status, reason = self.analysis.decide_policy(rows, context.source, context.destination, context.protocol, context.port,
             context.ingress_zone,context.egress_zone,context.protocol_number,context.source_fqdn,context.destination_fqdn,context.hop_destination if context.applied_dnat else None)
         self.analysis.metrics['policy_validation_ms']+=(time.perf_counter()-validation_started)*1000
         matched = policy.get('matchedRule')

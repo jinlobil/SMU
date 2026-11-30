@@ -39,3 +39,34 @@ def test_job_manager_persists_failure_details() -> None:
 
     assert job["status"] == "failed"
     assert "expected failure" in job["error"]["message"]
+
+
+def test_creation_response_is_a_small_queued_snapshot_even_for_fast_tasks():
+    manager=JobManager()
+    created=manager.create('test-fast',lambda _: {'rows':list(range(100))})
+    assert created['status']=='queued'
+    assert created['result'] is None
+
+
+def test_large_path_jobs_limit_concurrency_and_completed_history():
+    import time
+    import pytest
+    from backend.services.jobs import JobBusyError
+    manager=JobManager();release=threading.Event()
+    def hold(_):release.wait(2);return {'done':True}
+    first=manager.create('firewall-path-analysis',hold)
+    second=manager.create('firewall-path-analysis',hold)
+    try:
+        with pytest.raises(JobBusyError):manager.create('firewall-path-analysis',hold)
+    finally:release.set()
+    for identifier in (first['id'],second['id']):
+        deadline=time.monotonic()+2
+        while manager.get(identifier)['status'] not in {'completed','failed'} and time.monotonic()<deadline:time.sleep(.005)
+    for _ in range(10):
+        created=manager.create('firewall-path-analysis',lambda _: {'done':True})
+        deadline=time.monotonic()+2
+        while manager.get(created['id'])['status']!='completed' and time.monotonic()<deadline:time.sleep(.005)
+    deadline=time.monotonic()+2
+    while len(manager._jobs)>8 and time.monotonic()<deadline:time.sleep(.005)
+    assert len(manager._jobs)==8
+    assert manager.get(first['id']) is None and manager.get(created['id'])['status']=='completed'

@@ -2,11 +2,13 @@
 import copy
 import ipaddress
 import re
+from functools import lru_cache
 
 from backend.services.firewall_path_check import match_rules
 from backend.services.firewall_rule_export import _restore_rule_order
 
 
+@lru_cache(maxsize=4096)
 def normalized_service_lines(resolved,protocol):
     lines = resolved.splitlines()
     normalized=[]

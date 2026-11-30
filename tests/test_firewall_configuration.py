@@ -27,7 +27,7 @@ def cached(tmp_path,monkeypatch,data=None,names=('Cloud',)):
 
 def test_snapshot_persisted_reloaded_and_index_version_consistent(tmp_path,monkeypatch):
     current,calls=cached(tmp_path,monkeypatch)
-    path=tmp_path/'cache/firewall_config/cloud.json'
+    path=current.configuration.path('Cloud')
     assert path.exists() and calls==['Cloud']
     second=FirewallPathCheckService(tmp_path)
     snapshot=second.configuration.get('Cloud')
@@ -35,7 +35,7 @@ def test_snapshot_persisted_reloaded_and_index_version_consistent(tmp_path,monke
     assert second.configuration.index('Cloud').snapshot_id==snapshot['metadata']['snapshot_id']
     monkeypatch.setattr(FirewallClient,'get',lambda *args:pytest.fail('normal analysis called API'))
     result=second.check('100.1.1.10','203.0.113.10','TCP',443)
-    assert result['configuration']['refreshedAt']==snapshot['metadata']['refreshed_at']
+    assert result['configuration']['refreshedAt']==second.configuration.metadata['last_successful_refresh']
 
 
 def test_first_run_without_snapshot_returns_precise_unknown_without_api(tmp_path,monkeypatch):

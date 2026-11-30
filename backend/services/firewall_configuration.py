@@ -4,6 +4,8 @@ import copy
 import bisect
 import ipaddress
 import json
+import os
+import shutil
 import re
 import socket
 import ssl
@@ -27,7 +29,7 @@ SCHEMA_VERSION=1
 SAFE_REASONS=frozenset({
     'incomplete_snapshot','invalid_snapshot_tables','invalid_snapshot_objects','invalid_rule_name','duplicate_rule_name',
     'invalid_snapshot_metadata','invalid_snapshot_field','invalid_object_values','invalid_fqdn_values','index_version_mismatch',
-    'configuration_missing','empty_snapshot','unconfirmed_empty_rules','partial_response','partial_response_count','invalid_response_root','authentication_failed','partial_refresh_rejected',
+    'invalid_aws_topology','configuration_missing','empty_snapshot','unconfirmed_empty_rules','partial_response','partial_response_count','invalid_response_root','authentication_failed','partial_refresh_rejected',
 })
 
 
@@ -152,13 +154,25 @@ def normalize_objects(payloads, snapshot):
 
 class PrefixIndex:
     def __init__(self):
-        self.prefixes=defaultdict(lambda:defaultdict(set));self.any=set();self.sorted={};self.cache={}
+        self.prefixes=defaultdict(lambda:defaultdict(set));self.any=set();self.sorted={};self.cache={};self.networks=defaultdict(set)
     def freeze(self):
         self.sorted={key:sorted(values) for key,values in self.prefixes.items()}
     def add(self,text,identifier,wildcard=False):
         self.cache.clear();self.sorted.clear()
         if wildcard or any(is_wildcard_value(value) for value in text.splitlines()):self.any.add(identifier)
-        for network in _networks(text):self.prefixes[(network.version,network.prefixlen)][int(network.network_address)].add(identifier)
+        for network in _networks(text):
+            self.prefixes[(network.version,network.prefixlen)][int(network.network_address)].add(identifier)
+            self.networks[identifier].add(network)
+    def relation(self,query,identifier):
+        if query is None:return 'NO_MATCH'
+        if identifier in self.any:return 'CONTAINED_BY'
+        networks=self.networks.get(identifier,())
+        if len(networks)==1 and query in networks:return 'EXACT'
+        same=[net for net in networks if net.version==query.version]
+        if same and len(same)==len(networks) and all(net.subnet_of(query) for net in same):return 'CONTAINS'
+        if any(query.subnet_of(net) for net in same):return 'CONTAINED_BY'
+        if any(query.overlaps(net) for net in same):return 'OVERLAP'
+        return 'NO_MATCH'
     def contains(self,network):
         if self.any:return True
         if network is None:return False
@@ -188,7 +202,7 @@ class PrefixIndex:
 
 
 class ConfigurationIndex:
-    def __init__(self,snapshot):
+    def __init__(self,snapshot,progress=None):
         self.snapshot_id=snapshot.get('metadata',{}).get('snapshot_id')
         from backend.services.firewall_rule_export import _restore_rule_order
         self.ordered_rules=copy.deepcopy(snapshot.get('rules',[]));_restore_rule_order(self.ordered_rules)
@@ -197,6 +211,7 @@ class ConfigurationIndex:
         self.sides={side:PrefixIndex() for side in ('Source','Destination')}
         self.fqdns={side:defaultdict(set) for side in self.sides}
         self.objects=defaultdict(set);self.services=defaultdict(set);self.nat={field:PrefixIndex() for field in ('Original Source','Original Destination','Translated Source','Translated Destination')}
+        if progress:progress('BUILDING_OBJECT_INDEX','Object Index 생성')
         self.hostObjects=PrefixIndex()
         self.object_networks={}
         for name,text in snapshot.get('objects',{}).items():
@@ -217,6 +232,7 @@ class ConfigurationIndex:
             self.interface_refs[ref]=row;self.interface_refs['#'+ref]=row
             if row.get('Hardware'):self.interface_refs[row['Hardware']]=row
             if row.get('IP Address'):self.interface_by_address[row['IP Address']].append(row)
+        if progress:progress('BUILDING_RULE_INDEX','Rule Index 생성')
         for i,row in enumerate(self.ordered_rules):
             for side in self.sides:
                 refs=[]
@@ -244,6 +260,7 @@ class ConfigurationIndex:
             reference=self.aliases.get(value.lstrip('#'),self.interfaces.get(value.lstrip('#'),{}))
             if value.startswith('#') and reference.get('IP Address'):return reference['IP Address']
             return snapshot.get('objects',{}).get(value) or reference.get('IP Address') or value
+        if progress:progress('BUILDING_NAT_INDEX','NAT Index 생성')
         self.nat_rows=copy.deepcopy(snapshot.get('natRules',[]))
         self.nat_phases={'DNAT':set(),'SNAT':set()}
         for i,row in enumerate(self.nat_rows):
@@ -257,8 +274,9 @@ class ConfigurationIndex:
                 values=row.get(field,'').splitlines()
                 text='\n'.join(nat_address(value) for value in values)
                 index.add(text,i,wildcard=not values and field.startswith('Original '))
-                if text and (not _networks(text) or any(value not in snapshot.get('objects',{}) and not literal_address(value) and not is_wildcard_value(value) and value.casefold() not in {'original','masq'} for value in values)) and i not in index.any and text.casefold() not in {'original','masq'}:self.natUnresolved[field].add(i)
+                if text and (not _networks(text) or any(value not in snapshot.get('objects',{}) and value not in self.interface_refs and not literal_address(value) and not is_wildcard_value(value) and value.casefold() not in {'original','masq'} for value in values)) and i not in index.any and text.casefold() not in {'original','masq'}:self.natUnresolved[field].add(i)
         from backend.services.firewall_search_index import ServiceIndex
+        if progress:progress('BUILDING_SERVICE_INDEX','Service Index 생성')
         self.service_index=ServiceIndex(self.ordered_rules)
         self.nat_service_index=ServiceIndex(self.nat_rows,'Original Service','_Service Resolved','_service_wildcard')
         ordered=[{**row,'_Rule Position':row.get('Position',''),'_Rule After':row.get('After Rule','')} for row in self.nat_rows]
@@ -284,6 +302,7 @@ class ConfigurationIndex:
             self.cuts+=_networks(text)
         self.cuts=tuple(set(self.cuts))
         from backend.services.firewall_path_decisions import interface_network
+        if progress:progress('BUILDING_ROUTE_INDEX','Route Index 생성')
         self.connected_routes=PrefixIndex();self.connected_records={};self.route_records={};self.default_routes=[]
         for i,row in enumerate(self.interfaces.values()):
             cidr=interface_network(row)
@@ -351,11 +370,24 @@ class FirewallConfigurationStore:
         self.root=Path(root);self.directory=self.root/'cache/firewall_config'
         self.firewalls,self.collector=firewalls,collector
         self.lock=threading.RLock();self.refresh_lock=threading.Lock()
-        self.snapshots={};self.indexes={};self.topology=None;self.aws_data={};self.status={'running':False,'firewalls':{}}
+        self.snapshots={};self.indexes={};self.topology=None;self.aws_data={};self.metadata={}
+        self.active_directory=self.directory;self._pointer_invalid=False
+        try:
+            pointer=json.loads((self.directory/'current.json').read_text(encoding='utf-8'))
+            identifier=pointer['snapshot_id']
+            if not re.fullmatch(r'[a-f0-9]{32}',identifier):raise ValueError('invalid_generation')
+            self.active_directory=self.directory/'generations'/identifier
+            self.metadata=json.loads((self.active_directory/'metadata.json').read_text(encoding='utf-8'))
+            if self.metadata.get('snapshot_id')!=identifier or self.metadata.get('status')!='success':raise ValueError('invalid_generation')
+        except FileNotFoundError:
+            if (self.directory/'current.json').exists():self._pointer_invalid=True
+        except (OSError,ValueError,KeyError,TypeError):self._pointer_invalid=True
+        self.status={'running':False,'firewalls':{}}
         self.load()
         self.load_topology()
-    def path(self,name):return self.directory/(name.casefold()+'.json')
+    def path(self,name):return self.active_directory/(name.casefold()+'.json')
     def load(self):
+        if self._pointer_invalid:return
         try:
             status=json.loads((self.directory/'status.json').read_text(encoding='utf-8'))
             if isinstance(status,dict) and isinstance(status.get('firewalls'),dict):self.status={'running':False,'firewalls':{name:value for name,value in status['firewalls'].items() if isinstance(name,str) and isinstance(value,dict)}}
@@ -369,19 +401,30 @@ class FirewallConfigurationStore:
                 previous=self.status['firewalls'].get(name,{})
                 self.status['firewalls'][name]={**previous,'refresh_status':previous.get('refresh_status','loaded'),'last_successful_refresh':payload['metadata']['refreshed_at']}
             except (OSError,ValueError,KeyError,TypeError):continue
+        if self.metadata and self.metadata.get('snapshot_ids')!={name:row['metadata']['snapshot_id'] for name,row in self.snapshots.items()}:
+            self.snapshots={};self.indexes={};self.metadata={};self._pointer_invalid=True
     def load_topology(self):
         from backend.services.firewall_topology import TopologyIndex
+        if self._pointer_invalid:
+            self.snapshots={};self.indexes={};self.metadata={};self.aws_data={}
+            self.topology=TopologyIndex({}, {}, {})
+            return
         try:
-            manifest=json.loads((self.directory/'topology.json').read_text(encoding='utf-8'))
+            manifest=json.loads((self.active_directory/'topology.json').read_text(encoding='utf-8'))
             versions={name:row.get('metadata',{}).get('snapshot_id') for name,row in self.snapshots.items()}
             if manifest.get('snapshot_ids') != versions:raise ValueError('topology_version_mismatch')
             self.aws_data=manifest['aws']
         except FileNotFoundError:
+            if self.active_directory!=self.directory:
+                self.snapshots={};self.indexes={};self.metadata={};self.aws_data={}
+                self.topology=TopologyIndex({}, {}, {})
+                return
             # One-time migration from the pre-topology cache, not a per-query reload.
             try:self.aws_data=json.loads((self.root/'cache/aws.json').read_text(encoding='utf-8'))
             except (OSError,ValueError):self.aws_data={}
         except (OSError,ValueError,KeyError,TypeError):
             self.aws_data={}
+            if self.active_directory!=self.directory:self.snapshots={};self.indexes={};self.metadata={}
             log.warning('Firewall topology generation unavailable reason=topology_version_mismatch')
         if not isinstance(self.aws_data,dict):self.aws_data={}
         self.topology=TopologyIndex(self.snapshots,self.indexes,self.aws_data)
@@ -402,113 +445,117 @@ class FirewallConfigurationStore:
     def index(self,name):
         with self.lock:return self.indexes.get(name)
     def info(self):
-        with self.lock:return copy.deepcopy(self.status)
+        with self.lock:
+            value=copy.deepcopy(self.status)
+            stamps={name:row.get('checkedAt') for name,row in self.snapshots.items() if row.get('checkedAt')}
+            value['metadata']=copy.deepcopy(self.metadata)
+            value['configuration']={'refreshedAt':self.metadata.get('last_successful_refresh') or (min(stamps.values()) if stamps else None),'firewalls':stamps}
+            return value
     def refresh(self,_leased=False):
         if not _leased and not self.refresh_lock.acquire(blocking=False):return self.info()
         with self.lock:self.status['running']=True
-        pending_snapshots={};pending_indexes={};batch_failed=False
-        previous_snapshots=dict(self.snapshots)
+        from backend.services.refresh import RefreshService
+        from backend.services.firewall_operation import OperationProgress
+        progress=OperationProgress('configuration_refresh',self._progress,timeout=600)
+        self._refresh_operation=progress
         previous_status=copy.deepcopy(self.status['firewalls'])
-        batch_stage='aws_topology_collection'
+        identifier=uuid.uuid4().hex
+        staging=self.directory/'tmp'/identifier
+        target=self.directory/'generations'/identifier
+        pending_snapshots={};pending_indexes={};batch_failed=False;batch_stage='STARTING'
         try:
-            aws_error=None
-            try:aws_data=self.collect_aws_topology()
-            except Exception as exc:aws_data=self.aws_data;aws_error=exc
+            progress('STARTING','Configuration 최신화 시작')
             batch_stage='configuration_load'
-            for config in self.firewalls.configurations():
-                name=config['name'];attempt=datetime.now(timezone.utc).isoformat();started=time.perf_counter()
-                snapshot=None;previous=self.get(name);saved=False;stage='api_collection'
+            configurations=self.firewalls.configurations()
+            for position,config in enumerate(configurations):
+                name=config['name'];attempt=datetime.now(timezone.utc).isoformat();snapshot=None
+                stage='api_collection'
                 try:
-                    if not config.get('configured'):
-                        diagnostic=failure_diagnostic(ValueError('configuration_missing'),name,'Configuration','configuration')
-                        diagnostic['missing_fields']=[field for field in ('host','port','username','password') if not config.get(field)]
-                        log_failure(diagnostic)
-                        with self.lock:
-                            self.status['firewalls'][name]={**self.status['firewalls'].get(name,{}),
-                                'last_refresh_attempt':attempt,'refresh_status':'failed','error':'ValueError',
-                                'error_code':'configuration_missing','error_entities':['Configuration'],'diagnostics':[diagnostic]}
-                        batch_failed=True
-                        continue
-                    # This is the online Collector, not _snapshot()/analysis_snapshots().
+                    progress('FETCH_'+name.upper(),'Firewall Configuration 수집',position,len(configurations),firewall=name)
+                    if not config.get('configured'):raise ValueError('configuration_missing')
                     snapshot=copy.deepcopy(self.collector(config,True))
                     collected_at=datetime.now(timezone.utc).isoformat()
                     snapshot['metadata']={'schema_version':SCHEMA_VERSION,'snapshot_id':uuid.uuid4().hex,'firewall':name,'refreshed_at':collected_at,'source':'sophos_configuration_api'}
                     snapshot['checkedAt']=collected_at
+                    progress('VALIDATING','Configuration 검증',firewall=name)
                     stage='snapshot_validation';validate(snapshot,build_index=False)
+                    previous=self.get(name)
                     if previous and previous['rules'] and not snapshot['rules'] and not snapshot.get('confirmedEmptyRules',False):raise ValueError('unconfirmed_empty_rules')
-                    from backend.services.refresh import RefreshService
-                    stage='index_build';index=ConfigurationIndex(snapshot)
+                    stage='snapshot_save';progress('SAVING_SNAPSHOT','임시 Snapshot 저장',firewall=name)
+                    RefreshService(self.root).save_json_atomic(staging/(name.casefold()+'.json'),snapshot)
+                    stage='index_build';index=ConfigurationIndex(snapshot,progress=progress)
                     if index.snapshot_id!=snapshot['metadata']['snapshot_id']:raise ValueError('index_version_mismatch')
-                    stage='snapshot_save';RefreshService(self.root).save_json_atomic(self.path(name),snapshot);saved=True
-                    with self.lock:
-                        pending_snapshots[name]=snapshot;pending_indexes[name]=index
-                        self.status['firewalls'][name]={'last_refresh_attempt':attempt,'last_successful_refresh':collected_at,
-                            'refresh_status':'success','error':None,'error_code':None,'error_entities':[],'diagnostics':[]}
-                    log.info('Firewall refresh collected firewall=%s stage=prepared snapshot_id=%s elapsed_ms=%.2f',name,index.snapshot_id,(time.perf_counter()-started)*1000)
+                    pending_snapshots[name]=snapshot;pending_indexes[name]=index
+                    with self.lock:self.status['firewalls'][name]={'last_refresh_attempt':attempt,'last_successful_refresh':collected_at,'refresh_status':'success','error':None,'error_code':None,'error_entities':[],'diagnostics':[]}
                 except Exception as exc:
                     batch_failed=True
                     details=list(snapshot.get('collectionDiagnostics',[])) if isinstance(snapshot,dict) else []
                     diagnostic=failure_diagnostic(exc,name,'Snapshot',stage)
+                    if diagnostic['reason']=='configuration_missing':diagnostic['missing_fields']=[field for field in ('host','port','username','password') if not config.get(field)]
                     if not details:details.append(diagnostic);log_failure(diagnostic)
-                    if saved:
-                        try:
-                            from backend.services.refresh import RefreshService
-                            if previous is not None:RefreshService(self.root).save_json_atomic(self.path(name),previous)
-                            else:self.path(name).unlink(missing_ok=True)
-                        except Exception as rollback_exc:
-                            rollback=failure_diagnostic(rollback_exc,name,'Snapshot','snapshot_rollback')
-                            details.append(rollback);log_failure(rollback)
-                    with self.lock:
-                        old=self.status['firewalls'].get(name,{})
-                        self.status['firewalls'][name]={**old,'last_refresh_attempt':attempt,'refresh_status':'failed',
-                            'error':type(exc).__name__,'error_code':diagnostic['reason'],
-                            'error_entities':sorted({item['entity'] for item in details}),'diagnostics':details}
-                log.debug('Firewall configuration refresh firewall=%s elapsed_ms=%.2f',name,(time.perf_counter()-started)*1000)
-            if batch_failed:
-                batch_stage='batch_validation'
-                raise ValueError('partial_refresh_rejected')
-            if aws_error is not None:
-                batch_stage='aws_topology_collection'
-                raise aws_error
+                    with self.lock:self.status['firewalls'][name]={**previous_status.get(name,{}),'last_refresh_attempt':attempt,'refresh_status':'failed','error':type(exc).__name__,'error_code':diagnostic['reason'],'error_entities':sorted({item['entity'] for item in details}),'diagnostics':details}
+            if batch_failed:raise ValueError('partial_refresh_rejected')
+            batch_stage='aws_topology_collection';progress('FETCH_AWS','AWS Network 정보 수집')
+            aws_data=self.collect_aws_topology()
             from backend.services.firewall_topology import TopologyIndex
-            batch_stage='topology_build'
-            generation={**self.snapshots,**pending_snapshots};indexes={**self.indexes,**pending_indexes}
-            topology=TopologyIndex(generation,indexes,aws_data)
-            from backend.services.refresh import RefreshService
-            batch_stage='topology_save'
-            RefreshService(self.root).save_json_atomic(self.directory/'topology.json',{'snapshot_ids':topology.snapshot_ids,'aws':aws_data})
+            batch_stage='topology_build';progress('BUILDING_TOPOLOGY_INDEX','Topology Index 생성')
+            topology=TopologyIndex(pending_snapshots,pending_indexes,aws_data)
+            if topology.aws_errors:raise ValueError('invalid_aws_topology')
+            collected_at=datetime.now(timezone.utc).isoformat()
+            metadata={'snapshot_id':identifier,'last_successful_refresh':collected_at,'status':'success','firewalls':{name:'success' for name in pending_snapshots},'snapshot_ids':topology.snapshot_ids}
+            batch_stage='snapshot_save';progress('SAVING_SNAPSHOT','완성된 Snapshot 세대 저장')
+            save=RefreshService(self.root).save_json_atomic
+            save(staging/'topology.json',{'snapshot_ids':topology.snapshot_ids,'aws':aws_data})
+            save(staging/'aws_network.json',aws_data)
+            save(staging/'metadata.json',metadata)
+            save(staging/'index.json',{'snapshot_id':identifier,'snapshot_ids':topology.snapshot_ids,'schema_version':SCHEMA_VERSION})
+            progress('VALIDATING','저장된 세대 검증')
+            # Validate staged persistence before moving the single authoritative pointer.
+            for name,snapshot in pending_snapshots.items():
+                persisted=json.loads((staging/(name.casefold()+'.json')).read_text(encoding='utf-8'))
+                validate(persisted,build_index=False)
+                if persisted['metadata']['snapshot_id']!=topology.snapshot_ids[name]:raise ValueError('index_version_mismatch')
+            target.parent.mkdir(parents=True,exist_ok=True)
+            os.replace(staging,target)
+            batch_stage='generation_publish';progress('SWAPPING_MEMORY_INDEX','Snapshot / Memory Index 활성화')
             with self.lock:
-                self.snapshots=generation;self.indexes=indexes;self.aws_data=aws_data;self.topology=topology
+                save(self.directory/'current.json',{'snapshot_id':identifier})
+                self.active_directory=target;self.metadata=metadata;self._pointer_invalid=False
+                self.snapshots=pending_snapshots;self.indexes=pending_indexes;self.aws_data=aws_data;self.topology=topology
+            progress.published('Configuration 최신화 완료')
         except Exception as exc:
-            from backend.services.refresh import RefreshService
-            for name in pending_snapshots:
-                try:
-                    if name in previous_snapshots:RefreshService(self.root).save_json_atomic(self.path(name),previous_snapshots[name])
-                    else:self.path(name).unlink(missing_ok=True)
-                except Exception as rollback_exc:log_failure(failure_diagnostic(rollback_exc,name,'Snapshot','snapshot_rollback'))
-            pending_snapshots={};pending_indexes={}
-            from backend.services.firewall import FIREWALL_DEFINITIONS
-            for name in set(FIREWALL_DEFINITIONS)|set(self.status['firewalls']):
-                if batch_failed and self.status['firewalls'].get(name,{}).get('refresh_status')=='failed':continue
-                diagnostic=failure_diagnostic(exc,name,'Configuration',batch_stage)
-                log_failure(diagnostic)
-                with self.lock:
-                    self.status['firewalls'][name]={**previous_status.get(name,{}),
-                        'last_refresh_attempt':datetime.now(timezone.utc).isoformat(),'refresh_status':'failed',
-                        'error':type(exc).__name__,'error_code':diagnostic['reason'],'error_entities':['Configuration'],'diagnostics':[diagnostic]}
-        finally:
+            diagnostic=failure_diagnostic(exc,'Configuration','Snapshot',batch_stage)
+            log_failure(diagnostic)
             with self.lock:
-                self.status['running']=False
-            try:
-                from backend.services.refresh import RefreshService
-                RefreshService(self.root).save_json_atomic(self.directory/'status.json',self.info())
+                from backend.services.firewall import FIREWALL_DEFINITIONS
+                for name in set(FIREWALL_DEFINITIONS)|set(previous_status)|set(self.status['firewalls']):
+                    if self.status['firewalls'].get(name,{}).get('refresh_status')=='failed':continue
+                    self.status['firewalls'][name]={**previous_status.get(name,{}),'refresh_status':'failed','error':type(exc).__name__,'error_code':diagnostic['reason'],'diagnostics':[dict(diagnostic,firewall=name)],'error_entities':['Snapshot']}
+            progress.fail('Configuration 최신화 실패 · 이전 정상 Snapshot 유지')
+        finally:
+            if staging.exists():shutil.rmtree(staging,ignore_errors=True)
+            with self.lock:self.status['running']=False;self._refresh_operation=None
+            try:RefreshService(self.root).save_json_atomic(self.directory/'status.json',self.info())
             except Exception as exc:log_failure(failure_diagnostic(exc,'Local','Status','status_save'))
             finally:self.refresh_lock.release()
         return self.info()
+
+    def _progress(self,value):
+        with self.lock:self.status['progress']=value
+
+    def report_collection(self,firewall,entity,current,total):
+        operation=getattr(self,'_refresh_operation',None)
+        if operation:operation.check()
+        with self.lock:
+            value=self.status.get('progress',{})
+            if value.get('status')!='running':return
+            value.update(stage='NORMALIZING' if entity=='Normalize' else 'FETCH_'+firewall.upper(),message='Configuration 정규화' if entity=='Normalize' else 'Firewall Configuration 수집',firewall=firewall,entity=entity,current=current,total=total,updated_at=datetime.now(timezone.utc).isoformat())
     def start_refresh(self):
         # Mark running before launching, so duplicate clicks share one refresh.
         with self.lock:
             if self.status['running'] or not self.refresh_lock.acquire(blocking=False):return self.info()
             self.status['running']=True
+            self.status['progress']={'status':'running','operation':'configuration_refresh','stage':'STARTING',
+                'message':'Configuration 최신화 준비','current':0,'total':0,'updated_at':datetime.now(timezone.utc).isoformat()}
             threading.Thread(target=lambda:self.refresh(_leased=True),daemon=True,name='smu-firewall-config-refresh').start()
         return self.info()

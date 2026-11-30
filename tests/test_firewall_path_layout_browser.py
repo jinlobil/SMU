@@ -32,7 +32,14 @@ def path_browser(result, width=1440):
             browser = p.chromium.launch(executable_path=chromium, args=["--no-sandbox"])
             page = browser.new_page(viewport={"width": width, "height": 600})
             page.set_default_timeout(10000)
-            page.route("**/api/**", lambda route: route.fulfill(json={"data": result}) if route.request.url.endswith("/path-check") else route.fulfill(json={"data": {}}))
+            def api(route):
+                url=route.request.url
+                if url.endswith('/jobs/firewall-path-analysis'):data={'id':'fixture-path-job','status':'queued'}
+                elif url.endswith('/jobs/fixture-path-job'):data={'id':'fixture-path-job','status':'completed','result':result,'progress':{'status':'completed','operation':'path_analysis','stage':'COMPLETED','message':'분석 완료','current':1,'total':1,'updated_at':'2024-01-01T00:00:00+00:00'}}
+                elif url.endswith('/configuration/status'):data={'running':False,'configuration':result.get('configuration',{})}
+                else:data={}
+                route.fulfill(json={'data':data})
+            page.route("**/api/**",api)
             page.goto(f"http://127.0.0.1:{server.server_port}/response/firewall-path-check")
             page.add_style_tag(content="*, *::before, *::after { animation: none !important; transition: none !important; }")
             source = result.get('summary', {}).get('source') or '192.0.2.10'

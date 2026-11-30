@@ -81,13 +81,16 @@ class TopologyIndex:
         self.snapshots, self.indexes = snapshots, indexes
         self.aws_data = copy.deepcopy(aws_data) if isinstance(aws_data, dict) else {}
         self.aws_errors = []
+        self._endpoint_cache=OrderedDict();self._endpoint_lock=threading.RLock()
         for key in ('instances', 'network_interfaces', 'addresses', 'security_groups', 'security_group_rules'):
             values = self.aws_data.get(key, [])
             if not isinstance(values, list) or any(not isinstance(row, dict) for row in values):
                 self.aws_errors.append(key)
                 self.aws_data = {**self.aws_data, key: []}
         self.snapshot_ids = {name: row.get('metadata', {}).get('snapshot_id') for name, row in snapshots.items()}
+        from backend.services.firewall_configuration import PrefixIndex
         self.routes = RouteResolver(snapshots, indexes)
+        self.instance_addresses={value for row in self.aws_data.get('instances',[]) for value in (row.get('PrivateIpAddress'),row.get('PublicIpAddress')) if value}
         self.addresses, self.public_addresses, self.aws_addresses = {}, {}, {}
         self.edges = []
         for name, snapshot in snapshots.items():
@@ -110,7 +113,7 @@ class TopologyIndex:
                 cidr=interface_network(row)
                 if enabled(row) and cidr is not None:
                     self.connected.add(str(cidr),(name,i));self.connected_rows[(name,i)]=(cidr,row)
-        self.cache_lock=threading.RLock();self.partition_cache=OrderedDict();self.query_cache=OrderedDict()
+        self.cache_lock=threading.RLock();self.partition_cache=OrderedDict();self.query_cache=OrderedDict();self.wire_cache=OrderedDict()
         from collections import defaultdict
         self.sg_rules=defaultdict(list)
         for row in self.aws_data.get('security_group_rules',[]):
@@ -169,6 +172,28 @@ class TopologyIndex:
             else:
                 item['owner_type'] = 'instance'
 
+        from backend.services.firewall_configuration import PrefixIndex
+        self.aws_ip_index=PrefixIndex()
+        for address in self.aws_addresses:self.aws_ip_index.add(address,address)
+        self.aws_ip_index.freeze()
+        self._sg_scopes={};self.service_class_cache=OrderedDict()
+
+    def sg_scope(self,queries,egress):
+        from backend.services.firewall_configuration import PrefixIndex
+        groups={group for query in queries for address in self.aws_ip_index.find(query) for group in self.aws_addresses[address].get('groupIds',[])}
+        key=(tuple(sorted(groups)),egress)
+        with self._endpoint_lock:cached=self._sg_scopes.get(key)
+        if cached is not None:return cached
+        index=PrefixIndex();cuts=set()
+        for group in groups:
+            for i,row in enumerate(self.sg_rules.get((group,egress),[])):
+                cidr=network(row.get('CidrIpv4') or row.get('CidrIpv6'))
+                if cidr is not None:index.add(str(cidr),(group,i));cuts.add(cidr)
+        index.freeze();value=(index,cuts)
+        with self._endpoint_lock:
+            if len(self._sg_scopes)<256:self._sg_scopes[key]=value
+        return value
+
     def _add_aws(self, ip, item):
         old = self.aws_addresses.get(ip)
         if old and old.get('state') == 'UNKNOWN':
@@ -178,7 +203,17 @@ class TopologyIndex:
         else:
             self.aws_addresses[ip] = item
 
-    def resolve(self, query):
+    def resolve(self,query):
+        with self._endpoint_lock:
+            cached=self._endpoint_cache.get(query)
+        if cached is not None:return cached
+        value=self._resolve(query)
+        with self._endpoint_lock:
+            self._endpoint_cache[query]=value
+            if len(self._endpoint_cache)>8192:self._endpoint_cache.popitem(last=False)
+        return value
+
+    def _resolve(self, query):
         key = str(query.network_address) if query is not None and query.num_addresses == 1 else None
         aws = self.aws_addresses.get(key)
         if aws and aws.get('state') == 'UNKNOWN':
@@ -192,8 +227,7 @@ class TopologyIndex:
         if len(owners) > 1:
             return Endpoint('UNKNOWN_ENDPOINT', query, reason='Ambiguous firewall address ownership')
         if not aws and key:
-            possible = [item for item in self.aws_data.get('instances', []) if key in {item.get('PrivateIpAddress'), item.get('PublicIpAddress')} ]
-            if possible:
+            if key in self.instance_addresses:
                 return Endpoint('UNKNOWN_ENDPOINT', query, reason='EC2는 식별됐으나 IP에 연결된 ENI 확인 불가')
         if aws:
             return Endpoint('AWS_PUBLIC_IP' if aws['addressKind'] == 'public' else 'AWS_PRIVATE_IP', query, aws=aws)

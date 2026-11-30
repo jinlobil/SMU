@@ -223,8 +223,11 @@ def test_broad_cidr_overlap_does_not_invent_an_unconfigured_site_firewall(tmp_pa
     result=check(tmp_path,monkeypatch)
     current,_=service(tmp_path,monkeypatch)
     result=current.check('100.1.1.10','101.0.0.0/8','TCP',443)
-    assert result['summary']['status']=='PASS'
+    # Concrete collected/mapped ranges inside a broad prefix can differ. Never
+    # turn an unconfigured site into a fabricated Firewall hop or an all-range Allow.
+    assert result['summary']['status']=='WARNING'
     assert 'Seoul' not in result['path']
+    assert any(case['summary']['status']=='UNKNOWN' for case in result['networkResults'])
 
 
 def test_numeric_path_resolves_existing_fqdn_object_without_raw_dump(tmp_path,monkeypatch):

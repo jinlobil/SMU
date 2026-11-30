@@ -29,12 +29,15 @@ def _summary(steps, source, destination, protocol, port, warnings, partial=False
 
 
 class PathAnalysis:
-    def __init__(self, service, refresh=False):
+    def __init__(self, service, refresh=False, operation=None):
         self.service, self.refresh = service, refresh
+        from backend.services.firewall_operation import OperationProgress
+        self.operation=operation or OperationProgress("path_analysis")
         from backend.services.firewall_configuration import ConfigurationIndex
         # Pin Firewall snapshots, indexes and AWS topology under the same generation lock.
         with service.configuration.lock:
             self.snapshots = service.analysis_snapshots()
+            self.configuration_metadata=copy.deepcopy(service.configuration.metadata)
             self.indexes = {name: service.configuration.indexes[name] if service.configuration.snapshots.get(name) is snapshot and name in service.configuration.indexes else ConfigurationIndex(snapshot) for name, snapshot in self.snapshots.items()}
             self.topology = service.configuration.topology
             if self.topology is None or set(self.topology.snapshots) != set(self.snapshots) or any(self.topology.snapshots.get(name) is not row for name, row in self.snapshots.items()):
@@ -42,13 +45,13 @@ class PathAnalysis:
                 self.topology = TopologyIndex(self.snapshots, self.indexes, service.configuration.aws_data)
         self.metrics = dict.fromkeys(('normalize_ms','policy_lookup_ms','nat_match_ms','route_match_ms','path_decision_ms'), 0.0)
         self.configs = {name: {'name':name,'configured':True} for name in self.snapshots}
-        self.metrics.update(dict.fromkeys(('endpoint_lookup_ms','object_index_lookup_ms','group_lookup_ms','service_index_lookup_ms','nat_index_lookup_ms','policy_validation_ms','dynamic_path_ms'),0.0))
+        self.metrics.update(dict.fromkeys(('endpoint_lookup_ms','object_index_lookup_ms','group_lookup_ms','service_index_lookup_ms','nat_index_lookup_ms','policy_validation_ms','dynamic_path_ms','parse_input_ms','cidr_index_lookup_ms'),0.0))
         self.metrics.update(candidate_rule_count=0,candidate_nat_count=0,total_rule_count=sum(len(i.ordered_rules) for i in self.indexes.values()))
         self._candidate_rules=set();self._candidate_nats=set()
         self.dns = {}
         self.aws_data = self.topology.aws_data
         self._service_slices = {}
-        self._path_cache={}
+        self._path_cache={};self._policy_cache={}
 
     def snapshot(self, name):
         return self.snapshots.get(name)
@@ -56,6 +59,7 @@ class PathAnalysis:
     def endpoint(self, value, side):
         from backend.services.firewall_path_check import _query_endpoint
         started=time.perf_counter()
+        self.operation('RESOLVING_ENDPOINT','Endpoint 확인')
         key = value.strip()
         if key not in self.dns:
             from backend.services.fqdn import normalize_fqdn
@@ -67,17 +71,21 @@ class PathAnalysis:
         return self.dns[key]
 
     def analyze(self,source,destination,protocol,port,protocol_number,_partition=True):
+        self.operation.check()
         key=(str(source),str(destination),protocol,port,protocol_number,_partition)
-        if key in self._path_cache:return copy.deepcopy(self._path_cache[key])
+        if key in self._path_cache:return self._path_cache[key]
         result=self._analyze(source,destination,protocol,port,protocol_number,_partition)
-        if len(self._path_cache)<256:self._path_cache[key]=copy.deepcopy(result)
+        if len(self._path_cache)<2048:self._path_cache[key]=result
         return result
 
     def _analyze(self, source, destination, protocol, port, protocol_number, _partition=True):
         from backend.services.firewall_path_check import normalize_service
         source, destination = str(source or '').strip(), str(destination or '').strip()
         if not source and not destination: raise ValueError('Source 또는 Destination을 입력하세요')
+        parse_started=time.perf_counter()
+        self.operation('PARSING_INPUT','입력 주소 / 서비스 확인')
         protocol, port, number = normalize_service(protocol, port, protocol_number)
+        self.metrics['parse_input_ms']+=(time.perf_counter()-parse_started)*1000
         if not source or not destination:
             return self.reachability(source, destination, protocol, port, number)
         started=time.perf_counter()
@@ -180,13 +188,16 @@ class PathAnalysis:
 
     def _nat(self,snapshot,source,destination,protocol,port,phase,interface=None,matched_rule=None,ingress=None,egress=None,number=None):
         from backend.services.firewall_path_check import service_match_details, _position
+        self.operation('NAT_LOOKUP','NAT 후보 검증')
         started=time.perf_counter();candidates=[];uncertain=[]
         if phase=='DNAT':ingress=ingress or interface
         else:egress=egress or interface
         index=next((self.indexes[name] for name,value in self.snapshots.items() if value is snapshot),None)
         lookup=time.perf_counter()
         ids=(index.nat['Original Source'].find(source)|index.natUnresolved['Original Source'])&(index.nat['Original Destination'].find(destination)|index.natUnresolved['Original Destination']) if index else set()
-        if index:ids &= index.nat_phases[phase] & index.nat_service_index.find(protocol,port,number)
+        if index:
+            ids &= index.nat_phases[phase]
+            ids &= index.nat_service_index.find(protocol,port,number)
         self.metrics['nat_index_lookup_ms']+=(time.perf_counter()-lookup)*1000
         self._candidate_nats.update((id(snapshot),i) for i in ids)
         self.metrics['candidate_nat_count']=len(self._candidate_nats)
@@ -240,43 +251,67 @@ class PathAnalysis:
         return networks[0] if len(networks)==1 and networks[0].num_addresses==1 else None
 
     def network_analysis(self, base, source, destination, protocol, port, number):
+        self.operation('CIDR_INDEX_LOOKUP','CIDR Prefix Index 조회')
         from backend.services.firewall_path_check import _networks
-        sources={source};destinations={destination};cuts=set()
+        sources={source};destinations={destination};cuts=set();rule_domains={};nat_domains={}
         for _ in range(4):
             old=(len(sources),len(destinations))
             for name,index in self.indexes.items():
                 ids=(set().union(*(index.nat['Original Source'].find(q) for q in sources))|index.natUnresolved['Original Source']) & (set().union(*(index.nat['Original Destination'].find(q) for q in destinations))|index.natUnresolved['Original Destination']) & index.nat_service_index.find(protocol,port,number)
-                for i in ids:
+                nat_domains.setdefault(name,set()).update(ids)
+                expandable=set().union(*(index.nat['Original Source'].find(q) for q in sources)) & set().union(*(index.nat['Original Destination'].find(q) for q in destinations))
+                for i in ids & expandable:
                     row=index.nat_rows[i]
                     sources.update(self._networks(row.get('Translated Source',''),self.snapshots[name]))
                     destinations.update(self._networks(row.get('Translated Destination',''),self.snapshots[name]))
             if old==(len(sources),len(destinations)):break
         for name,index in self.indexes.items():
-            src_ids=set().union(*(index.rules('Destination',q) for q in destinations)) & index.service_index.find(protocol,port,number)
-            dst_ids=set().union(*(index.rules('Source',q) for q in sources)) & index.service_index.find(protocol,port,number)
-            cuts.update(net for i in src_ids for net in index.ordered_rules[i]['_Source Networks'])
-            cuts.update(net for i in dst_ids for net in index.ordered_rules[i]['_Destination Networks'])
+            relevant=(set().union(*(index.rules('Source',q) for q in sources)) &
+                set().union(*(index.rules('Destination',q) for q in destinations)) & index.service_index.find(protocol,port,number))
+            rule_domains[name]=relevant
+            cuts.update(net for i in relevant for net in index.ordered_rules[i]['_Source Networks'])
+            cuts.update(net for i in relevant for net in index.ordered_rules[i]['_Destination Networks'])
             cuts.update(index.route_cuts);cuts.update(row['_cidr'] for row in index.connected_records.values())
         cuts.update(ipaddress.ip_network(value) for value in self.topology.aws_addresses)
         cuts.update(ipaddress.ip_network(value) for value in self.topology.addresses)
-        def partition(network):
-            low,high=int(network.network_address),int(network.broadcast_address)+1
+        # Index boundaries describe predicates, not individual addresses. Aggregate equivalent
+        # intervals before the Cartesian product and keep their exact coverage in the result.
+        for name,index in self.indexes.items():
+            for i in nat_domains.get(name,()):
+                for field in ('Original Source','Original Destination'):
+                    cuts.update(net for text in index.nat_rows[i].get(field,'').splitlines() for net in self._networks(text,self.snapshots[name]))
+        source_sg,source_cuts=self.topology.sg_scope(destinations,False)
+        destination_sg,destination_cuts=self.topology.sg_scope(sources,True)
+        cuts.update(source_cuts);cuts.update(destination_cuts)
+        cuts.update(mapping.network for mapping in NETWORK_MAPPINGS)
+        def partition(query,sg_index):
+            low,high=int(query.network_address),int(query.broadcast_address)+1
             points={low,high}
             for cut in cuts:
-                if cut.version==network.version:
+                if cut.version==query.version:
                     a,b=int(cut.network_address),int(cut.broadcast_address)+1
                     if low<a<high:points.add(a)
                     if low<b<high:points.add(b)
-            address=ipaddress.IPv4Address if network.version==4 else ipaddress.IPv6Address
-            bounds=sorted(points)
-            return [scope for a,b in zip(bounds,bounds[1:]) for scope in ipaddress.summarize_address_range(address(a),address(b-1))]
-        sources,destinations=partition(source),partition(destination)
+            address=ipaddress.IPv4Address if query.version==4 else ipaddress.IPv6Address
+            bounds=sorted(points);classes={}
+            for a,b in zip(bounds,bounds[1:]):
+                self.operation.check()
+                scope=ipaddress.ip_network(address(a))
+                fingerprint=self._address_class(scope,sg_index,rule_domains,nat_domains)
+                value=classes.setdefault(fingerprint,[scope,[]])
+                value[1].extend(str(net) for net in ipaddress.summarize_address_range(address(a),address(b-1)))
+            return list(classes.values())
+        started=time.perf_counter()
+        sources,destinations=partition(source,source_sg),partition(destination,destination_sg)
+        self.metrics['cidr_index_lookup_ms']+=(time.perf_counter()-started)*1000
         if len(sources)==len(destinations)==1:return None
         cases=[]
-        for index,(src,dst) in enumerate(product(sources,destinations)):
+        for index,((src,src_coverage),(dst,dst_coverage)) in enumerate(product(sources,destinations)):
             if index>=256:break
+            self.operation('DYNAMIC_PATH_ANALYSIS','CIDR 조건별 Path 검증',index,min(len(sources)*len(destinations),256))
             result=self.analyze(str(src),str(dst),protocol,port,number,_partition=False)
-            cases.append({'source':str(src),'destination':str(dst),'target':str(src)+' → '+str(dst),
+            cases.append({'source':str(src),'destination':str(dst),'sourceNetworks':src_coverage,'destinationNetworks':dst_coverage,
+                'target':'; '.join(src_coverage)+' → '+'; '.join(dst_coverage),
                 'summary':result['summary'],'analysisPath':result['analysisPath'],'progress':result['progress'],
                 'returnPath':result.get('returnPath'),'serviceResults':result.get('serviceResults',[]),'_result':result})
         representative=next((case for case in cases if case['summary']['status']=='BLOCK'),cases[0])
@@ -301,10 +336,24 @@ class PathAnalysis:
         base.update(networkResults=[] if uniform else cases,networkCoverage={'total':total,'analyzed':len(cases),'uniform':uniform})
         return base
 
+    def _address_class(self,scope,sg_index=None,rule_domains=None,nat_domains=None):
+        fingerprint=[]
+        for name,index in self.indexes.items():
+            route=self.topology.routes.select(name,scope)
+            fingerprint.append((name,tuple(sorted(index.rules('Source',scope)&rule_domains[name])),tuple(sorted(index.rules('Destination',scope)&rule_domains[name])),
+                tuple(tuple(sorted(index.nat[field].find(scope)&nat_domains.get(name,set()))) for field in ('Original Source','Original Destination','Translated Source','Translated Destination')),
+                (route or {}).get('network'),(route or {}).get('interface'),(route or {}).get('gateway'),(route or {}).get('ambiguous')))
+        endpoint=self.topology.resolve(scope);owner=endpoint.owner or {};aws=endpoint.aws or {}
+        fingerprint.append((endpoint.kind,owner.get('firewall'),owner.get('interface'),aws.get('eniId'),
+            str(scope) if aws else None,tuple(sorted(sg_index.find(scope))) if sg_index else (),scope.is_global))
+        return tuple(fingerprint)
+
     def policy_candidates(self,snapshot,source,destination,source_fqdn=None,destination_fqdn=None,protocol=None,port=None,number=None,published_destination=None):
+        self.operation('POLICY_CANDIDATE_LOOKUP','관련 정책 후보 조회')
         started=time.perf_counter()
         index=next((self.indexes[name] for name,value in self.snapshots.items() if value is snapshot),None)
         if not index:return []
+        self.operation('OBJECT_INDEX_LOOKUP','주소 / 그룹 Reverse Index 조회')
         source_ids=index.rules('Source',source,source_fqdn)
         destination_ids=index.rules('Destination',destination,destination_fqdn)
         if published_destination is not None:
@@ -312,6 +361,7 @@ class PathAnalysis:
             destination_ids |= set().union(*(index.interface_rules[row['Name']] for row in refs)) if refs else set()
         ids=source_ids & destination_ids
         self.metrics['object_index_lookup_ms']+=(time.perf_counter()-started)*1000
+        self.operation('SERVICE_LOOKUP','서비스 Index 조회')
         service_started=time.perf_counter()
         if protocol is not None:ids &= index.service_index.find(protocol,port,number)
         self.metrics['service_index_lookup_ms']+=(time.perf_counter()-service_started)*1000
@@ -320,7 +370,27 @@ class PathAnalysis:
         self.metrics['policy_lookup_ms']+=(time.perf_counter()-started)*1000
         return [index.ordered_rules[i] for i in sorted(ids)]
 
-    def scoped_service_slices(self,source,destination,protocol,number):
+    def decide_policy(self,rows,source,destination,protocol,port,source_zone,destination_zone,number=None,source_fqdn=None,destination_fqdn=None,published_destination=None):
+        from backend.services.firewall_path_check import _query_address_match,service_match_details
+        from backend.services.firewall_path_decisions import decide_policy,normalized_service_lines
+        self.operation('POLICY_VALIDATION','관련 정책 검증',0,len(rows))
+        predicates=[]
+        for row in rows:
+            source_match=_query_address_match(source,source_fqdn,row,'Source',True)
+            destination_match=_query_address_match(destination,destination_fqdn,row,'Destination',True)
+            resolved='\n'.join(normalized_service_lines(row.get('Service Resolved / Protocol / Port',''),protocol))
+            service=service_match_details(protocol,port,row.get('Service',''),resolved,row.get('service_wildcard') is True,number)
+            predicates.append((id(row),source_match['match'],source_match['resolverFailed'],destination_match['match'],destination_match['resolverFailed'],
+                service['protocolMatch'],service['portMatch'],service['protocolNumberMatch'],service['anyService']))
+        key=(tuple(predicates),protocol,number,source_zone,destination_zone,source_fqdn,destination_fqdn,str(published_destination))
+        if key not in self._policy_cache:
+            self._policy_cache[key]=decide_policy(rows,source,destination,protocol,port,source_zone,destination_zone,number,source_fqdn,destination_fqdn,published_destination)
+            if len(self._policy_cache)>4096:self._policy_cache.pop(next(iter(self._policy_cache)))
+        value=self._policy_cache[key]
+        self.operation('POLICY_VALIDATION','정책 검증 완료',len(rows),len(rows))
+        return value  # Read-only decisions; packet builders copy only the surrounding result.
+
+    def scoped_service_slices(self,source,destination,protocol,number,fqdn_mode=False):
         """Collect bounds from address candidates and reachable NAT translations only."""
         sources={source};destinations={destination};policy_ids={};nat_ids={}
         for _ in range(4):
@@ -329,7 +399,8 @@ class PathAnalysis:
                 src=set().union(*(index.nat['Original Source'].find(q) for q in sources))|index.natUnresolved['Original Source']
                 dst=set().union(*(index.nat['Original Destination'].find(q) for q in destinations))|index.natUnresolved['Original Destination']
                 ids=src&dst;nat_ids.setdefault(name,set()).update(ids)
-                for i in ids:
+                expandable=set().union(*(index.nat['Original Source'].find(q) for q in sources)) & set().union(*(index.nat['Original Destination'].find(q) for q in destinations))
+                for i in ids & expandable:
                     row=index.nat_rows[i]
                     for field,target in [('Translated Source',sources),('Translated Destination',destinations)]:
                         if row.get(field,'').casefold()=='masq':continue
@@ -338,6 +409,29 @@ class PathAnalysis:
         subsets=[]
         for name,index in self.indexes.items():
             ids=set().union(*(index.rules('Source',q) for q in sources)) & set().union(*(index.rules('Destination',q) for q in destinations))
+            from backend.services.firewall_path_check import zone_match
+            source_zones={(self.topology.routes.select(name,q) or {}).get('zone') for q in sources}
+            destination_zones={(self.topology.routes.select(name,q) or {}).get('zone') for q in destinations}
+            ids={i for i in ids if any(zone_match(zone,index.ordered_rules[i].get('Source Zone','')) for zone in source_zones)
+                and any(zone_match(zone,index.ordered_rules[i].get('Destination Zone','')) for zone in destination_zones)}
+            # An enabled, ordered, fully matching Any-service rule terminates policy search.
+            # Lower-priority service bounds cannot change this firewall's decision.
+            from backend.services.firewall_path_check import _query_address_match,_position
+            terminal=[]
+            for i in ids:
+                row=index.ordered_rules[i]
+                position=_position(str(row.get('_Rule Order',''))) or _position(row.get('_Rule Position',''))
+                if position is None or row.get('Status','').casefold() not in {'enable','enabled','활성'}:continue
+                if row.get('Action','').casefold() not in {'allow','accept','drop','deny','reject'}:continue
+                if not (row.get('service_wildcard') or any(is_wildcard_value(v) for v in (row.get('Service','')+'\n'+row.get('Service Resolved / Protocol / Port','')).splitlines())):continue
+                if not all(_query_address_match(q,None,row,'Source',True)['match']=='full' for q in sources):continue
+                if not all(_query_address_match(q,None,row,'Destination',True)['match']=='full' for q in destinations):continue
+                if not all(zone_match(zone,row.get('Source Zone','')) for zone in source_zones):continue
+                if not all(zone_match(zone,row.get('Destination Zone','')) for zone in destination_zones):continue
+                terminal.append(position)
+            if terminal:
+                cutoff=min(terminal)
+                ids={i for i in ids if (_position(str(index.ordered_rules[i].get('_Rule Order',''))) or _position(index.ordered_rules[i].get('_Rule Position','')) or -1)<=cutoff}
             policy_ids[name]=ids
             rows=[index.ordered_rules[i] for i in sorted(ids)]
             for i in nat_ids.get(name,()):
@@ -347,28 +441,124 @@ class PathAnalysis:
             subsets.append({'rules':rows})
         groups={g for q in sources|destinations for g in (self.topology.resolve(q).aws or {}).get('groupIds',[])}
         sg_rows=[row for g in groups for direction in (False,True) for row in self.topology.sg_rules.get((g,direction),[])]
-        key=(protocol,number,tuple((n,tuple(sorted(ids))) for n,ids in policy_ids.items()),tuple((n,tuple(sorted(ids))) for n,ids in nat_ids.items()),tuple(sorted(groups)))
+        key=(protocol,number,tuple((n,tuple(sorted(ids))) for n,ids in policy_ids.items()),tuple((n,tuple(sorted(ids))) for n,ids in nat_ids.items()),tuple(sorted(groups)),tuple(sorted(map(str,sources))),tuple(sorted(map(str,destinations))),fqdn_mode)
         with self.topology.cache_lock:
             cached=self.topology.partition_cache.get(key)
         if cached is not None:return cached
+        self.operation('SERVICE_LOOKUP','서비스 범위 후보 조회')
         slices=service_slices(protocol,None,number,subsets,{'security_group_rules':sg_rows})
+        slices=self._deduplicate_service_slices(slices,policy_ids,nat_ids,sg_rows,sources,destinations,fqdn_mode)
         with self.topology.cache_lock:
             self.topology.partition_cache[key]=slices
             if len(self.topology.partition_cache)>256:self.topology.partition_cache.popitem(last=False)
         return slices
 
+    def _deduplicate_service_slices(self,slices,policy_ids,nat_ids,sg_rows,sources=(),destinations=(),fqdn_mode=False):
+        """Merge adjacent ranges before path validation, only if every service predicate agrees."""
+        from backend.services.firewall_path_check import _query_address_match,zone_match,_position
+        plans={}
+        for name,ids in policy_ids.items():
+            index=self.indexes[name]
+            fallback=fqdn_mode or any(index.ordered_rules[i].get('_Source Interface Networks') or index.ordered_rules[i].get('_Destination Interface Networks') for i in ids)
+            if fallback:plans[name]=None;continue
+            variants=[]
+            for source,destination in product(sources,destinations):
+                source_zone=(self.topology.routes.select(name,source) or {}).get('zone')
+                destination_zone=(self.topology.routes.select(name,destination) or {}).get('zone')
+                records=[]
+                for i in ids:
+                    row=index.ordered_rules[i]
+                    if row.get('Status','').casefold() not in {'enable','enabled','활성'}:continue
+                    if not zone_match(source_zone,row.get('Source Zone','')) or not zone_match(destination_zone,row.get('Destination Zone','')):continue
+                    a=_query_address_match(source,None,row,'Source',True);b=_query_address_match(destination,None,row,'Destination',True)
+                    failed_a=a['resolverFailed'] or bool(row.get('_Source Missing Objects')) and a['match']!='full'
+                    failed_b=b['resolverFailed'] or bool(row.get('_Destination Missing Objects')) and b['match']!='full'
+                    if a['match']=='none' and not failed_a or b['match']=='none' and not failed_b:continue
+                    position=_position(str(row.get('_Rule Order',''))) or _position(row.get('_Rule Position',''))
+                    records.append((i,position,a['match']=='full' and b['match']=='full',failed_a or failed_b,
+                        bool(row.get('_Missing Services')) or bool(row.get('Service')) and not row.get('Service Resolved / Protocol / Port') and not row.get('service_wildcard'),
+                        a['match']=='partial' or b['match']=='partial'))
+                variants.append(records)
+            plans[name]=variants
+        cache_key=(tuple(slices),tuple((name,None if records is None else frozenset(tuple(sorted(variant)) for variant in records),tuple(sorted(policy_ids.get(name,set()))),tuple(sorted(nat_ids.get(name,set())))) for name,records in sorted(plans.items())),tuple(id(row) for row in sg_rows))
+        with self.topology.cache_lock:cached=self.topology.service_class_cache.get(cache_key)
+        if cached is not None:return cached
+        result=[];last=None
+        for protocol,start,end,number in slices:
+            self.operation.check()
+            key=[protocol,number];merge_key=[protocol,number]
+            for name,index in self.indexes.items():
+                matched=index.service_index.find(protocol,start,number)&policy_ids.get(name,set())
+                # Unknown service syntax stays conservative: preserve the entire matching set.
+                compiled=plans.get(name) is not None and protocol in {'TCP','UDP'}
+                if plans.get(name) is None or protocol not in {'TCP','UDP'} :
+                    policy_signature=tuple(sorted(matched))
+                else:
+                    from backend.services.firewall_path_check import service_match_details
+                    for i in matched & (index.service_index.unknown|index.service_index.protocols.get('IP',set())):
+                        row=index.ordered_rules[i]
+                        lines=[line for line in normalized_service_lines(row.get('Service Resolved / Protocol / Port',''),protocol) if 'Protocol:' not in line or line.split('Protocol:',1)[1].split('|',1)[0].strip().upper()==protocol]
+                        if not service_match_details(protocol,start,row.get('Service',''),'\n'.join(lines),row.get('service_wildcard',False),number)['serviceMatch']:matched.discard(i)
+                    variants=[]
+                    for records in plans[name]:
+                        active=[row for row in records if row[0] in matched and row[2]]
+                        positions=[row[1] for row in active]
+                        reliable=len(active)<2 or all(value is not None for value in positions) and len(set(positions))==len(positions)
+                        first=min(active,key=lambda row:row[1]) if active and reliable and all(value is not None for value in positions) else active[0] if len(active)==1 else None
+                        cutoff=first[1] if first else None
+                        unresolved=tuple(row[0] for row in records if (row[0] in matched or row[4]) and (row[3] or row[4] and row[0] not in matched) and (cutoff is None or row[1] is None or row[1]<=cutoff))
+                        partial=tuple(row[0] for row in records if row[0] in matched and row[5]) if not active else ()
+                        variants.append((first[0] if first else None,unresolved,bool(partial),() if reliable else tuple(row[0] for row in active)))
+                    policy_signature=tuple(variants)
+                nat_signature=tuple(sorted(index.nat_service_index.find(protocol,start,number)&nat_ids.get(name,set())))
+                key.append((name,policy_signature,nat_signature))
+                merge_key.append((name,tuple((value[0],bool(value[1]),value[2],value[3]) for value in policy_signature) if compiled else policy_signature,nat_signature))
+                local_signature=tuple(i for i,row in enumerate(self.snapshots[name].get('localServices',[])) if row.get('protocol')==protocol and row.get('port')==start)
+                key.append(local_signature);merge_key.append(local_signature)
+            for i,row in enumerate(sg_rows):
+                actual=str(row.get('IpProtocol','-1'))
+                matches=actual=='-1' or actual.casefold()==protocol.casefold() or actual==str({'TCP':6,'UDP':17,'ICMP':1,'ICMPV6':58}.get(protocol,number))
+                if matches and protocol in {'TCP','UDP'} and start is not None:
+                    matches=int(row.get('FromPort',0) or 0)<=start<=int(row.get('ToPort',65535) or 65535)
+                if matches:key.append(('sg',i));merge_key.append(('sg',i))
+            signature=tuple(key);coalesce_signature=tuple(merge_key)
+            if result and coalesce_signature==last and start is not None and result[-1][2] is not None and result[-1][2]+1==start:
+                result[-1]=(protocol,result[-1][1],end,number,result[-1][4])
+            else:result.append((protocol,start,end,number,signature))
+            last=coalesce_signature
+        with self.topology.cache_lock:
+            self.topology.service_class_cache[cache_key]=result
+            if len(self.topology.service_class_cache)>512:self.topology.service_class_cache.popitem(last=False)
+        return result
+
     def service_analysis(self, base, source, destination, protocol, number, source_fqdn=None, destination_fqdn=None):
         original_endpoints=(base['source'],base['destination'])
         original_service=(base['protocol'],base['port'],base.get('protocolNumber'))
         key=(str(source),str(destination),protocol,number)
-        if key not in self._service_slices:self._service_slices[key]=self.scoped_service_slices(source,destination,protocol,number)
+        if key not in self._service_slices:self._service_slices[key]=self.scoped_service_slices(source,destination,protocol,number,bool(source_fqdn or destination_fqdn))
         slices=self._service_slices[key]
-        cases=[]
-        for current,start,end,coverage in slices[:1024]:
+        cases=[];evaluated={}
+        for slice_index,(current,start,end,coverage,decision_key) in enumerate(slices[:1024]):
+            self.operation('DYNAMIC_PATH_ANALYSIS','서비스별 Path 검증',slice_index,min(len(slices),1024))
             numbers=list(coverage) if isinstance(coverage,tuple) else [coverage]
             num=numbers[0]
-            pair=self.base(str(source),str(destination),current,start,num)
-            pair=self.enhance(pair,source,destination,current,start,num,source_fqdn,destination_fqdn)
+            if decision_key in evaluated:
+                original=evaluated[decision_key]
+                pair={**original,'port':start,'summary':{**original['summary'],'service':f'{current} / {start}'}}
+                path=[];packet_port=start
+                for step in original['analysisPath']:
+                    if step['type']=='dnat' and step.get('translation'):
+                        translation={**step['translation'],'originalPort':packet_port}
+                        if step.get('nat',{}).get('Translated Service','').casefold() in {'','original'}:translation['translatedPort']=packet_port
+                        packet_port=translation.get('translatedPort',packet_port)
+                        step={**step,'translation':translation}
+                    path.append(step)
+                pair['analysisPath']=path;pair['pathSteps']=path
+                self.metrics['service_path_reused']=self.metrics.get('service_path_reused',0)+1
+            else:
+                pair=self.base(str(source),str(destination),current,start,num)
+                pair=self.enhance(pair,source,destination,current,start,num,source_fqdn,destination_fqdn)
+                evaluated[decision_key]=pair
             signature=(pair['summary']['status'],tuple((step['type'],step.get('firewall'),step['status'],(step.get('matchedRule') or {}).get('rule'),step.get('rule')) for step in pair['analysisPath']))
             if cases and cases[-1]['protocol']==current and cases[-1]['protocolNumber']==num and cases[-1]['_signature']==signature and start is not None and cases[-1]['toPort']==start-1:
                 cases[-1]['toPort']=end
@@ -405,6 +595,7 @@ class PathAnalysis:
         return base
 
     def enhance(self, base, source, destination, protocol, port, number, source_fqdn=None, destination_fqdn=None):
+        self.operation('DYNAMIC_PATH_ANALYSIS','Dynamic Path 검증')
         from backend.services.firewall_packet import DynamicPathBuilder
         started = time.perf_counter()
         try:
@@ -416,6 +607,8 @@ class PathAnalysis:
     def reachability(self, source, destination, protocol, port, number):
         from backend.services.firewall_path_check import _networks, _query_address_match, service_match_details, zone_match
         mode='SOURCE_REACHABILITY' if source else 'DESTINATION_EXPOSURE'
+        self.operation('CIDR_INDEX_LOOKUP','Source / Destination Prefix Index 조회')
+        lookup_started=time.perf_counter()
         value=source or destination; endpoint=self.endpoint(value,'Source' if source else 'Destination')
         known, fqdn, addresses, site=endpoint
         units={}; publications=[];related_policies={};unresolved_search=[];discovery_queries=set()
@@ -436,6 +629,7 @@ class PathAnalysis:
                 queries += [net for item in nat.get(related_field,'').splitlines() for net in self._networks(item,snapshot)]
             discovery_queries.update(q for q in queries if q is not None)
             ids=set()
+            self.operation('OBJECT_INDEX_LOOKUP','주소 / 그룹 Reverse Index 조회')
             lookup=time.perf_counter()
             for query in queries:ids.update(index.rules(side,query,fqdn))
             self.metrics['object_index_lookup_ms']+=(time.perf_counter()-lookup)*1000
@@ -457,7 +651,7 @@ class PathAnalysis:
                 if not any(service_match_details(protocol,port,row.get('Service',''),line,row.get('service_wildcard') is True,number)['serviceMatch'] for line in normalized_service_lines(resolved_service,protocol) or ['']) and not row.get('_Missing Services'):continue
                 policy_ref={'id':name+':'+str(row_id),'firewall':name,'rule':row.get('Rule Name',''),'action':row.get('Action',''),
                     'source':row.get('Source Object',''),'destination':row.get('Destination Object',''),'service':row.get('Service',''),
-                    'status':row.get('Status',''),'snapshotId':index.snapshot_id}
+                    'status':row.get('Status',''),'snapshotId':index.snapshot_id,'addressRelations':sorted({index.sides[side].relation(query,row_id) for query in queries if query is not None})}
                 related_policies[policy_ref['id']]=policy_ref
                 names=row.get(other+' Object','').splitlines() or ['ANY'] if row.get(other.lower()+'_wildcard') else row.get(other+' Object','').splitlines()
                 for object_name in names:
@@ -479,6 +673,7 @@ class PathAnalysis:
                     if translated is not None and known is not None and translated.version==known.version and translated.overlaps(known):
                         publications.append({'firewall':name,'rule':nat['Rule Name'],'publishedVia':nat.get('Original Destination',''),
                                              'originalService':nat.get('Original Service',''),'target':str(translated),'status':nat.get('Status','')})
+        self.metrics['cidr_index_lookup_ms']+=(time.perf_counter()-lookup_started)*1000
         groups=[]
         def mini_path(cases,state):
             value=copy.deepcopy(cases[0].get('progress',{})) if cases else {'nodes':[],'links':[]}
@@ -513,6 +708,8 @@ class PathAnalysis:
             cuts.update(ipaddress.ip_network(value) for value in self.topology.aws_addresses)
             cuts.update(ipaddress.ip_network(value) for value in self.topology.addresses)
             cuts.update(mapping.network for mapping in NETWORK_MAPPINGS)
+            wildcard_sg,sg_cuts=self.topology.sg_scope(discovery_queries,bool(source))
+            cuts.update(sg_cuts)
             for index in self.indexes.values():cuts.update(row['_cidr'] for row in index.connected_records.values())
             address_type=ipaddress.IPv4Address if version==4 else ipaddress.IPv6Address
             cuts.update(getattr(address_type._constants,'_private_networks',()))
@@ -539,20 +736,22 @@ class PathAnalysis:
                     fingerprint.append((name,tuple(sorted(rows)),(route or {}).get('network'),(route or {}).get('interface'),(route or {}).get('gateway'),nat_candidates))
                 endpoint=self.topology.resolve(scope)
                 owner=endpoint.owner or {};aws=endpoint.aws or {}
-                fingerprint.append((endpoint.kind,owner.get('firewall'),owner.get('interface'),aws.get('eniId'),str(scope) if aws else None))
+                fingerprint.append((endpoint.kind,owner.get('firewall'),owner.get('interface'),aws.get('eniId'),str(scope) if aws else None,tuple(sorted(wildcard_sg.find(scope)))))
                 group=grouped.setdefault(tuple(fingerprint),[str(scope),[],zones])
                 group[1].extend(str(net) for net in ipaddress.summarize_address_range(address(low),address(high-1)))
             wildcard_cache['classes']=list(grouped.values())
             value=[(target,coverage) for target,coverage,zones in wildcard_cache['classes'] if not any(zones.get(name) for name in unit['firewalls']) or any(zone_match(zones.get(name),unit['zone']) for name in unit['firewalls'] if zones.get(name))]
             wildcard_cache[cache_key]=value
             return value
-        for unit in list(units.values())[:500]:
+        for unit_index,unit in enumerate(list(units.values())[:500]):
+            self.operation.set_scope(unit_index,min(len(units),500))
+            self.operation('DYNAMIC_PATH_ANALYSIS','후보 주소 범위별 Path 검증',unit_index,min(len(units),500))
             scopes=wildcard_targets(unit) if unit['wildcard'] else [(target,[target]) for target in (unit['networks'] or [value for value in unit['fqdns'] if '*' not in value])]
             targets=[target for target,coverage in scopes]
             cases=[]
             for target,coverage in scopes:
                 try:
-                    result=self.analyze(value if source else target,target if source else value,protocol,port,number,_partition=not unit['wildcard'])
+                    result=self.analyze(value if source else target,target if source else value,protocol,port,number,_partition=not unit['wildcard'] or known is not None and known.num_addresses>1)
                     cases.append({'target':target,'coveredNetworks':coverage,'source':value if source else target,'destination':target if source else value,
                         'summary':result['summary'],'analysisPath':result['analysisPath'],'progress':result.get('progress',{}),'returnPath':result.get('returnPath'),
                         'serviceResults':result.get('serviceResults',[]),'networkResults':result.get('networkResults',[]),'resolvedResults':result.get('resolvedResults',[]),'pathContext':result.get('pathContext'),'details':result.get('details',{})})
@@ -578,6 +777,8 @@ class PathAnalysis:
                         groups.append({**unit,'label':unit['label']+' → Published '+address,'publication':publication,
                             'status':next(iter(states)) if len(states)==1 else 'WARNING' if states else 'UNKNOWN',
                             'reason':'DNAT 공개 주소를 통한 실제 경로 분석','results':exposure_cases,'policyCount':len(unit['relatedPolicies']),'miniPath':mini_path(exposure_cases,next(iter(states)) if len(states)==1 else 'WARNING')})
+        self.operation.set_scope(min(len(units),500),min(len(units),500))
+        self.operation('GROUPING_RESULTS','검증 결과 그룹화',len(groups),len(groups))
         warnings=[]
         if len(units)>500:warnings.append('500개 그룹 분석 한도 · 나머지 범위 미확인')
         failures=[f'{name} {entity}: {message}' for name,snapshot in self.snapshots.items() for entity,message in snapshot.get('configurationErrors',{}).items()]

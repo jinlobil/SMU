@@ -246,7 +246,7 @@ def test_refresh_pins_aws_topology_and_rebuilds_join_only_on_refresh(tmp_path, m
     assert calls == ['network']
     assert '8.8.4.6' in current.configuration.topology.public_addresses
     assert '8.8.4.6' not in pinned.topology.public_addresses
-    manifest = json.loads((tmp_path / 'cache/firewall_config/topology.json').read_text())
+    manifest = json.loads((current.configuration.active_directory / 'topology.json').read_text())
     assert manifest['snapshot_ids'] == current.configuration.topology.snapshot_ids
     assert manifest['aws'] == fresh
     check(current)

@@ -13,7 +13,7 @@ APP_IMPORT_STARTED = time.perf_counter()
 
 from fastapi import Body, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from backend.config import WEB_ERROR_LOG
@@ -22,7 +22,7 @@ from backend.logging_config import configure_logging
 from backend.services.endpoints import EndpointService
 from backend.services.organizations import OrganizationService
 from backend.services.aws_assets import AwsAssetService
-from backend.services.jobs import JobManager
+from backend.services.jobs import JobManager, JobBusyError
 from backend.services.refresh import RefreshService
 from backend.services.detections import DetectionService
 from backend.services.email_security import EmailSecurityService
@@ -88,8 +88,9 @@ theme_preset_service = ThemePresetService(PROJECT_ROOT)
 report_service = ReportService(PROJECT_ROOT)
 system_metrics_service = SystemMetricsService(PROJECT_ROOT)
 watchdog_manager = WatchdogManager(PROJECT_ROOT)
-scheduler_service = SchedulerService(PROJECT_ROOT, refresh_service, watchdog_manager)
-scheduler_service.firewall_configuration_refresh = firewall_path_check_service.configuration.refresh
+scheduler_service = SchedulerService(PROJECT_ROOT, refresh_service, watchdog_manager,
+    firewall_configuration_refresh=firewall_path_check_service.configuration.refresh,
+    firewall_configuration_info=firewall_path_check_service.configuration.info)
 integration_service = IntegrationService(PROJECT_ROOT)
 exception_service = ExceptionService(PROJECT_ROOT)
 content_service = ContentService(PROJECT_ROOT)
@@ -335,11 +336,21 @@ def firewall_path_check(payload: dict = Body()) -> dict:
         result = firewall_path_check_service.check(
             str(payload.get("source", "")), str(payload.get("destination", "")),
             str(payload.get("protocol", "ANY") or "ANY"), payload.get("port"),
-            refresh=bool(payload.get("refresh", False)), protocol_number=payload.get("protocolNumber"),
+            refresh=False, protocol_number=payload.get("protocolNumber"),
         )
+    except TimeoutError:
+        return error_response(str(uuid.uuid4()), "PATH_ANALYSIS_TIMEOUT", "분석 제한 시간을 초과했습니다. 주소 또는 서비스 범위를 줄여 다시 분석해 주세요.", 408)
     except (ValueError, TypeError) as exc:
         return error_response(str(uuid.uuid4()), "INVALID_PATH_CHECK", str(exc), 400)
     return {"success": True, "data": result}
+
+
+@app.post("/api/jobs/firewall-path-analysis", status_code=202)
+def start_firewall_path_analysis(payload: dict = Body()) -> dict:
+    # Keep the synchronous route for existing callers; the UI polls this existing JobManager.
+    def task(progress):return firewall_path_check_service.check_job(payload,progress)
+    try:return {'success':True,'data':job_manager.create('firewall-path-analysis',task,timeout_seconds=65)}
+    except JobBusyError:return error_response(str(uuid.uuid4()),'ANALYSIS_BUSY','다른 Firewall Path 분석이 진행 중입니다. 잠시 후 다시 실행해 주세요.',409)
 
 
 @app.post("/api/jobs/firewall", status_code=202)
@@ -893,7 +904,7 @@ def learner_history(source: str, scopeType: str, scopeKey: str, behaviorType: st
     return {"success":True,"data":LearnerService(PROJECT_ROOT).history(source,scopeType,scopeKey,behaviorType,behaviorKey)}
 
 @app.get("/api/jobs/{job_id}")
-def get_job(job_id: str) -> dict:
+def get_job(job_id: str, request: Request) -> dict:
     job = job_manager.get(job_id)
     if job is None:
         try:
@@ -903,6 +914,15 @@ def get_job(job_id: str) -> dict:
     if job is None:
         request_id = str(uuid.uuid4())
         return error_response(request_id, "JOB_NOT_FOUND", f"Job not found: {job_id}", 404)
+    if job.get('type')=='firewall-path-analysis' and job.get('status')=='completed':
+        # This result is already a JSON-safe graph. Avoid a second recursive
+        # FastAPI walk over the large object pool before serializing it.
+        response=JSONResponse({'success':True,'data':job})
+        accepted=request.headers.get('accept-encoding','').replace(' ','').lower()
+        if 'gzip' in accepted and 'gzip;q=0' not in accepted:
+            import gzip
+            return Response(gzip.compress(response.body,compresslevel=3),media_type='application/json',headers={'Content-Encoding':'gzip','Vary':'Accept-Encoding'})
+        return response
     return {"success": True, "data": job}
 
 
