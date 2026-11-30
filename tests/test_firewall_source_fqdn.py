@@ -89,7 +89,7 @@ def test_source_fqdn_form_submits_unchanged_with_existing_ui(tmp_path, monkeypat
     result = path_service(tmp_path, monkeypatch).check('host.example.com', '100.1.2.10', 'TCP', 443)
     with path_browser(result) as page:
         page.get_by_label('Source IP / CIDR / FQDN', exact=True).fill('host.example.com')
-        with page.expect_request('**/api/firewall/path-check') as sent:
+        with page.expect_request('**/api/jobs/firewall-path-analysis') as sent:
             page.get_by_role('button', name='분석', exact=True).click()
         assert sent.value.post_data_json['source'] == 'host.example.com'
         assert page.get_by_label('Destination IP / CIDR / FQDN', exact=True).count() == 1

@@ -9,7 +9,7 @@ def test_response_menu_and_route_include_firewall_path_check() -> None:
     page = (ROOT / "frontend/src/pages/FirewallPathCheckPage.tsx").read_text(encoding="utf-8")
     assert '{ label: "Firewall Path Analysis", route: "/response/firewall-path-check" }' in app
     assert '<Route path="/response/firewall-path-check" element={<FirewallPathCheckPage />} />' in app
-    assert '"/api/firewall/path-check"' in page
+    assert '"/api/jobs/firewall-path-analysis"' in page
     assert "최신 정보 다시 조회" in page
 
 

@@ -69,7 +69,7 @@ def test_one_sided_summary_selection_displays_only_selected_path(tmp_path,monkey
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         page.get_by_label('Source IP / CIDR / FQDN',exact=True).fill(source)
         page.get_by_label('Destination IP / CIDR / FQDN',exact=True).fill(destination)
-        with page.expect_request('**/api/firewall/path-check') as sent:
+        with page.expect_request('**/api/jobs/firewall-path-analysis') as sent:
             page.get_by_role('button',name='분석',exact=True).click()
         assert sent.value.post_data_json['source']==source and sent.value.post_data_json['destination']==destination
 

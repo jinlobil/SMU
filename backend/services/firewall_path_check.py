@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from functools import lru_cache
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,6 +53,7 @@ def address_match(requested: ipaddress.IPv4Network, objects: str, resolved: str,
     return address_match_details(requested, objects, resolved, semantic_wildcard)["match"]
 
 
+@lru_cache(maxsize=4096)
 def zone_match(expected: str | None, rule_zones: str) -> bool:
     if not expected:
         return True
@@ -59,6 +61,7 @@ def zone_match(expected: str | None, rule_zones: str) -> bool:
     return any(is_wildcard_value(value) or value.casefold() == expected.casefold() for value in zones)
 
 
+@lru_cache(maxsize=16384)
 def service_match_details(protocol: str, port: int | None, service_names: str, resolved: str,
                           semantic_wildcard: bool = False, protocol_number: int | None = None) -> dict[str, Any]:
     any_service = semantic_wildcard or any(is_wildcard_value(value) for value in f"{service_names}\n{resolved}".splitlines())
@@ -306,10 +309,14 @@ class FirewallPathCheckService:
         client=FirewallClient(config)
         payloads,errors,diagnostics={},{},[]
         last_entity=['FirewallRule']
+        collected=[0]
         native_get=client.get
         def tracked_get(entity):
+            self.configuration.report_collection(config['name'],entity,collected[0],len(ENTITIES)+7)
             last_entity[0]=entity
-            return native_get(entity)
+            response=native_get(entity)
+            collected[0]+=1
+            return response
         client.get=tracked_get
         def failed(exc,entity,stage,raw=None):
             diagnostic=failure_diagnostic(exc,config['name'],entity,stage,raw)
@@ -356,6 +363,7 @@ class FirewallPathCheckService:
             except Exception as exc:
                 failed(exc,entity,'parse',raw)
                 if entity=='UnicastRoute':snapshot['routeError']=errors[entity]
+        self.configuration.report_collection(config['name'],'Normalize',0,0)
         try:normalize_objects(payloads,snapshot)
         except Exception as exc:failed(exc,'Objects','normalize')
         snapshot['confirmedEmptyRules']=bool(re.search(r'(?:totalrecords|totalcount|total)[=\s>]+[\"\']?0(?:[\"\'<\s])',payloads.get('Rule',''),re.I))
@@ -374,14 +382,48 @@ class FirewallPathCheckService:
         with self.configuration.lock:
             return dict(self.configuration.snapshots)
 
+    def check_job(self,payload,progress):
+        from backend.services.firewall_path_payload import pack_path_result,cached_path_result
+        from backend.services.firewall_operation import OperationProgress
+        started=time.perf_counter()
+        source,destination=str(payload.get('source','')).strip(),str(payload.get('destination','')).strip()
+        protocol,port,number=normalize_service(str(payload.get('protocol','ANY') or 'ANY'),payload.get('port'),payload.get('protocolNumber'))
+        with self.configuration.lock:
+            topology=self.configuration.topology
+            state=repr(self.configuration.status['firewalls'])
+        key=(source,destination,protocol,port,number,state)
+        cached=None
+        if topology is not None:
+            with topology.cache_lock:cached=topology.wire_cache.get(key)
+        finalizing=OperationProgress('path_analysis',progress,timeout=65)
+        if cached is not None:
+            finalizing('FINALIZING','분석 결과 준비')
+            result=cached_path_result(cached,round((time.perf_counter()-started)*1000,3))
+            finalizing('COMPLETED','Firewall Path 분석 완료',1,1)
+            return result
+        def report(value):
+            if value.get('stage')!='COMPLETED':progress(value)
+        result=self.check(source,destination,protocol,port,protocol_number=number,progress_callback=report,timeout_seconds=60)
+        finalizing('FINALIZING','분석 결과 전송 준비')
+        packed=pack_path_result(result)
+        if topology is not None:
+            with topology.cache_lock:
+                topology.wire_cache[key]=packed
+                if len(topology.wire_cache)>4:topology.wire_cache.popitem(last=False)
+        finalizing('COMPLETED','Firewall Path 분석 완료',1,1)
+        return packed
+
     def check(self, source_value: str = '', destination_value: str = '', protocol: str = "ANY", port: Any = None,
-              refresh: bool = False, protocol_number: Any = None) -> dict[str, Any]:
+              refresh: bool = False, protocol_number: Any = None, progress_callback=None, timeout_seconds=60) -> dict[str, Any]:
         from backend.services.firewall_path_analysis import PathAnalysis
         if not str(source_value or "").strip() and not str(destination_value or "").strip():raise ValueError("Source 또는 Destination을 입력하세요")
         normalize_service(protocol,port,protocol_number)
         started=time.perf_counter()
         if refresh:self.configuration.refresh()
-        analysis=PathAnalysis(self,False)
+        from backend.services.firewall_operation import OperationProgress
+        operation=OperationProgress('path_analysis',progress_callback,timeout=timeout_seconds)
+        operation('STARTING','Firewall Path 분석 시작')
+        analysis=PathAnalysis(self,False,operation=operation)
         import copy
         normalized=normalize_service(protocol,port,protocol_number)
         key=(str(source_value or '').strip(),str(destination_value or '').strip(),*normalized)
@@ -390,7 +432,10 @@ class FirewallPathCheckService:
         if cached is not None:
             result=copy.deepcopy(cached);analysis.metrics['cache_hit']=True
         else:
-            result=analysis.analyze(source_value,destination_value,protocol,port,protocol_number)
+            try:result=analysis.analyze(source_value,destination_value,protocol,port,protocol_number)
+            except Exception:
+                operation.fail('Firewall Path 분석 실패')
+                raise
             analysis.metrics['cache_hit']=False
             with analysis.topology.cache_lock:
                 analysis.topology.query_cache[key]=copy.deepcopy(result)
@@ -398,7 +443,8 @@ class FirewallPathCheckService:
         if not analysis.snapshots and not analysis.aws_data:
             result['summary'].update(status='UNKNOWN',primaryReason='Configuration Snapshot이 없습니다. 최신 정보 다시 조회를 먼저 실행해 주세요.')
         stamps={name:snapshot.get('checkedAt','') for name,snapshot in analysis.snapshots.items() if snapshot.get('checkedAt')}
-        result['configuration']={'refreshedAt':min(stamps.values()) if stamps else None,'firewalls':stamps,
+        operation('FINALIZING','분석 결과 준비')
+        result['configuration']={'refreshedAt':analysis.configuration_metadata.get('last_successful_refresh') or (min(stamps.values()) if stamps else None),'firewalls':stamps,
             'snapshots':{name:snapshot.get('metadata',{}).get('snapshot_id') for name,snapshot in analysis.snapshots.items()}}
         result['configuration']['awsCollectedAt']=(analysis.topology.aws_data.get('metadata') or {}).get('fetched_at')
         result['configuration']['topologySnapshots']=analysis.topology.snapshot_ids
@@ -412,7 +458,9 @@ class FirewallPathCheckService:
                 result.setdefault('findings',[]).append({'severity':'WARNING','message':message})
                 result['summary'].setdefault('warnings',[]).append(message)
                 if result['summary']['status']=='PASS':result['summary']['status']='WARNING'
+        analysis.metrics.update(object_lookup_ms=analysis.metrics['object_index_lookup_ms'],service_lookup_ms=analysis.metrics['service_index_lookup_ms'],nat_lookup_ms=analysis.metrics['nat_index_lookup_ms'],total_nat_count=sum(len(index.nat_rows) for index in analysis.indexes.values()))
         result['metrics']={**analysis.metrics,'total_ms':round((time.perf_counter()-started)*1000,3)}
         import logging
         logging.getLogger('smu.firewall.path').debug('Path analysis mode=%s metrics=%s',result.get('mode'),result['metrics'])
+        operation('COMPLETED','Firewall Path 분석 완료',1,1)
         return result

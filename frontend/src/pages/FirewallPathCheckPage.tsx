@@ -1,5 +1,33 @@
 import { useState, useEffect, useRef } from "react";
 
+type Operation = { status: string; operation: string; stage: string; message: string; current: number; total: number; updated_at: string; scope_current?: number; scope_total?: number; firewall?: string; entity?: string };
+async function readApi(url: string, options?: RequestInit) {
+  const response = await fetch(url, { ...options, signal: AbortSignal.timeout(15000) });
+  const payload = await response.json();
+  if (!response.ok) {
+    const error = new Error(payload?.error?.message || "상태 조회 실패 · 연결을 확인해 주세요");
+    Object.assign(error, { status: response.status }); throw error;
+  }
+  return payload.data;
+}
+function decodePathResult(value: any): any {
+  if (value?.format !== "smu-firewall-path-graph-v1") return value;
+  if (!Array.isArray(value.nodes) || !Array.isArray(value.texts)) throw new Error("분석 결과 형식 오류");
+  const objects: any[] = value.nodes.map((node: any) => node.type === "list" ? [] : Object.create(null));
+  const read = (item: any): any => {
+    if (item && typeof item === "object") {
+      if (Number.isInteger(item.$path_ref) && item.$path_ref >= 0 && item.$path_ref < objects.length) return objects[item.$path_ref];
+      if (Number.isInteger(item.$path_text) && item.$path_text >= 0 && item.$path_text < value.texts.length) return value.texts[item.$path_text];
+      throw new Error("분석 결과 참조 오류");
+    }
+    return item;
+  };
+  value.nodes.forEach((node: any, index: number) => {
+    if (node.type === "list") node.items.forEach((item: any) => objects[index].push(read(item)));
+    else Object.entries(node.items).forEach(([key, item]) => { objects[index][key] = read(item); });
+  });
+  return read(value.root);
+}
 type Status = "PASS" | "BLOCK" | "WARNING" | "UNKNOWN" | "NOT_REACHED";
 type Summary = {
   status: Status; source?: string; destination?: string; service?: string;
@@ -83,25 +111,80 @@ export function FirewallPathCheckPage() {
   const [filter, setFilter] = useState("ALL");
   const [refreshing, setRefreshing] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [configurationTime, setConfigurationTime] = useState<string | null>(null);
+  const [configurationLoaded, setConfigurationLoaded] = useState(false);
+  const [operation, setOperation] = useState<Operation | null>(null);
+  const [clock, setClock] = useState(Date.now());
+  const [pendingJob, setPendingJob] = useState<string | null>(null);
+  const mounted = useRef(true);
+  const monitorVersion = useRef(0);
+  const monitor = async (id: string) => {
+    const version = ++monitorVersion.current;
+    setLoading(true); setPendingJob(id);
+    try {
+      while (mounted.current && version === monitorVersion.current) {
+        const job = await readApi(`/api/jobs/${id}`);
+        if (!mounted.current || version !== monitorVersion.current) return;
+        if (job.progress) setOperation(job.progress);
+        if (job.status === "completed" || job.status === "failed") {
+          sessionStorage.removeItem("smu-firewall-path-job"); setPendingJob(null);
+          if (job.status === "failed") throw new Error(job.error?.message || "분석 실패");
+          const completed = decodePathResult(job.result);
+          setResult(completed); setConfigurationTime(current => {
+            const received = completed?.configuration?.refreshedAt;
+            return received && (!current || !Number.isFinite(Date.parse(current)) || Date.parse(received) >= Date.parse(current)) ? received : current;
+          });
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 700));
+      }
+    } catch (reason) {
+      if (mounted.current) {
+        if ((reason as { status?: number }).status === 404) {
+          sessionStorage.removeItem("smu-firewall-path-job"); setPendingJob(null); setOperation(null);
+          setError("작업 상태를 찾을 수 없습니다. 다시 분석해 주세요.");
+        } else setError(String(reason));
+      }
+    }
+    finally { if (mounted.current && version === monitorVersion.current) setLoading(false); }
+  };
+  useEffect(() => {
+    mounted.current = true;
+    readApi("/api/firewall/configuration/status").then(data => {
+      if (!mounted.current) return;
+      setConfigurationTime(data?.configuration?.refreshedAt || null); setConfigurationLoaded(true);
+      if (data?.running) { setRefreshing(true); if (data.progress) setOperation(data.progress); }
+    }).catch(reason => { if (mounted.current) setError(String(reason)); });
+    const previous = sessionStorage.getItem("smu-firewall-path-job");
+    if (previous) void monitor(previous);
+    return () => { mounted.current = false; monitorVersion.current++; };
+  }, []);
   const [error, setError] = useState("");
+  useEffect(() => {
+    if (operation?.status !== "running") return;
+    setClock(Date.now());
+    const timer = setInterval(() => setClock(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [operation?.status]);
   const usesPort = protocol === "TCP" || protocol === "UDP";
   const usesProtocolNumber = protocol === "IP";
   const run = async (refresh = false) => {
     setLoading(true); setError(""); setResult(null); setOpenedGroup(null); setFilter("ALL"); setSelected(null); setResolved(null); setNetwork(null); setService(null);
     try {
-      if (!source.trim() && !destination.trim()) throw new Error("Source 또는 Destination을 입력하세요");
-      const response = await fetch("/api/firewall/path-check", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source, destination, protocol, port: usesPort && port.trim() ? Number(port) : null, protocolNumber: protocol === "IP" && protocolNumber.trim() ? Number(protocolNumber) : null, refresh: false }) });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload?.error?.message || "Path Check 실패");
-      setResult(payload.data);
+      if (!source.trim() && !destination.trim()) return;
+      const job = await readApi("/api/jobs/firewall-path-analysis", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source, destination, protocol, port: usesPort && port.trim() ? Number(port) : null, protocolNumber: protocol === "IP" && protocolNumber.trim() ? Number(protocolNumber) : null }) });
+      sessionStorage.setItem("smu-firewall-path-job", job.id);
+      await monitor(job.id);
     } catch (reason) { setError(String(reason)); } finally { setLoading(false); }
   };
   const runRef = useRef(run); runRef.current = run;
   const refreshConfiguration = async () => {
     setError("");
     try {
-      const response = await fetch("/api/firewall/configuration/refresh", { method: "POST" });
+      const response = await fetch("/api/firewall/configuration/refresh", { method: "POST", signal: AbortSignal.timeout(15000) });
       if (!response.ok) throw new Error("Configuration Refresh 시작 실패");
+      const payload = await response.json();
+      if (payload.data.progress) setOperation(payload.data.progress);
       setRefreshing(true);
     } catch (reason) { setError(String(reason)); }
   };
@@ -110,11 +193,13 @@ export function FirewallPathCheckPage() {
     let cancelled = false, timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try {
-        const response = await fetch("/api/firewall/configuration/status");
+        const response = await fetch("/api/firewall/configuration/status", { signal: AbortSignal.timeout(15000) });
         if (!response.ok) throw new Error("Configuration Refresh 상태 조회 실패");
         const payload = await response.json();
         if (cancelled) return;
         if (typeof payload?.data?.running !== "boolean") throw new Error("Configuration Refresh 상태 응답 형식 오류");
+        setConfigurationTime(payload.data.configuration?.refreshedAt || null); setConfigurationLoaded(true);
+        if (payload.data.progress) setOperation(payload.data.progress);
         if (payload.data.running) timer = setTimeout(poll, 1000);
         else {
           const failures = Object.entries(payload.data.firewalls || {}).filter(([, value]) => (value as { refresh_status?: string }).refresh_status === "failed");
@@ -150,8 +235,18 @@ export function FirewallPathCheckPage() {
   result?.groups?.forEach(group => { if (group.status === "PASS") counts.PASS++; else if (group.status === "BLOCK") counts.BLOCK++; else counts.ATTENTION++; });
   const statusOrder: Record<Status, number> = { PASS: 0, BLOCK: 1, WARNING: 2, UNKNOWN: 3, NOT_REACHED: 4 };
   const orderedGroups = result?.groups?.map((group, i) => ({ group, i })).sort((a, b) => statusOrder[a.group.status] - statusOrder[b.group.status]);
-  return <><header className="topbar"><div><p className="breadcrumb">Response / Firewall / Firewall Path Analysis</p><h1>Firewall Path Analysis</h1></div><div className="path-config-status"><small>Configuration 기준 {result?.configuration?.refreshedAt ? new Date(result.configuration.refreshedAt).toLocaleString() : "저장된 Snapshot 없음"}</small><button disabled={refreshing} onClick={refreshConfiguration}>{refreshing ? "최신 정보 조회 중..." : "최신 정보 다시 조회"}</button></div></header>
+  return <><header className="topbar"><div><p className="breadcrumb">Response / Firewall / Firewall Path Analysis</p><h1>Firewall Path Analysis</h1></div><div className="path-config-status"><small>Configuration 기준 {configurationTime ? new Date(configurationTime).toLocaleString("ko-KR", { timeZone: "Asia/Seoul" }) : configurationLoaded ? "저장된 Snapshot 없음" : "Snapshot 상태 확인 중"}</small><button disabled={refreshing || loading} onClick={refreshConfiguration}>{refreshing ? "최신 정보 조회 중..." : "최신 정보 다시 조회"}</button></div></header>
     <section className="panel path-check-form"><div className="integration-form-pair"><label>Source IP / CIDR / FQDN<input placeholder="(선택)" value={source} onChange={event => setSource(event.target.value)} /></label><label>Destination IP / CIDR / FQDN<input placeholder="(선택)" value={destination} onChange={event => setDestination(event.target.value)} /></label></div><div className="integration-form-pair"><label>Protocol<select value={protocol} onChange={event => { const value = event.target.value; setProtocol(value); if (!["TCP", "UDP"].includes(value)) setPort(""); if (value !== "IP") setProtocolNumber(""); }}><option value="ANY">ANY</option><option value="TCP">TCP</option><option value="UDP">UDP</option><option value="ICMP">ICMP</option><option value="ICMPV6">ICMPv6</option><option value="IP">IP</option></select></label><label>{usesProtocolNumber ? "Protocol Number (Optional)" : "Destination Port (Optional)"}<input type="number" min={usesProtocolNumber ? 0 : 1} max={usesProtocolNumber ? 255 : 65535} value={usesProtocolNumber ? protocolNumber : port} onChange={event => usesProtocolNumber ? setProtocolNumber(event.target.value) : setPort(event.target.value)} placeholder={usesPort || usesProtocolNumber ? "ANY" : "Port 미사용"} disabled={!usesPort && !usesProtocolNumber} /></label></div><div className="firewall-buttons"><button className="primary-action" disabled={loading || (!source.trim() && !destination.trim())} onClick={() => run(false)}>{loading ? "분석 중..." : "분석"}</button></div>{error && <div className="error-banner">{error}</div>}</section>
+    {!operation && !loading && pendingJob && <section className="panel firewall-buttons"><button onClick={() => { setError(""); void monitor(pendingJob); }}>진행 상태 다시 확인</button></section>}
+    {operation && <section className="panel scheduler-progress" aria-label="작업 진행상태" role="status" aria-live="polite" data-stage={operation.stage}>
+      <b>{operation.operation === "configuration_refresh" ? "Configuration 최신화" : "Firewall Path 분석"} · {operation.message}</b>
+      <span>{operation.firewall} {operation.entity} {operation.total > 0 ? `${operation.current} / ${operation.total}` : ""}</span>
+      {(operation.scope_total || 0) > 0 && <span>주소 범위 검증 {operation.scope_current} / {operation.scope_total}</span>}
+      {operation.scope_total ? <progress style={{ accentColor: "var(--accent)" }} aria-label="주소 범위 검증 진행률" value={operation.scope_current || 0} max={operation.scope_total} /> : operation.total > 0 ? <progress style={{ accentColor: "var(--accent)" }} aria-label="현재 단계 진행률" value={operation.current} max={operation.total} /> : operation.status === "running" && <progress style={{ accentColor: "var(--accent)" }} aria-label="처리 단계 진행 중" />}
+      {operation.status === "running" && <small>마지막 상태 갱신 {Math.max(0, Math.floor((clock - Date.parse(operation.updated_at)) / 1000))}초 전</small>}
+      {!loading && pendingJob && <button onClick={() => { setError(""); void monitor(pendingJob); }}>진행 상태 다시 확인</button>}
+      {!refreshing && operation.operation === "configuration_refresh" && operation.status === "running" && <button onClick={() => setRefreshing(true)}>진행 상태 다시 확인</button>}
+    </section>}
     {result && summary && <>
       {oneSided ? <section className="panel path-policy-summary"><div className="path-mode"><small>분석 유형</small><b data-mode={result.mode}>{result.mode === "SOURCE_REACHABILITY" ? "Source Only" : "Destination Only"}</b></div><div><h2>{result.mode === "SOURCE_REACHABILITY" ? `${result.summary.source}에서 접근 가능한 대상` : `${result.summary.destination}으로 접근 가능한 출발지`}</h2><small>Configuration 기준 접근 범위 · 관련 정책 {result.policyCount || 0}개</small>{result.summary.warnings?.[0] && <p className="path-snapshot-note">{result.summary.warnings[0]}</p>}</div><div className="path-counts"><b>총 {counts.ALL}개</b><span data-count="PASS">✓ 허용 {counts.PASS}</span><span data-count="BLOCK">✕ 차단 {counts.BLOCK}</span><span data-count="ATTENTION">⚠ 주의 {counts.ATTENTION}</span></div></section> : <section className="panel path-summary" aria-label="분석 결론"><div><b data-mode={result.mode || "PATH"}>{oneSided ? result.mode === "SOURCE_REACHABILITY" ? "Source Only" : "Destination Only" : "PATH"}</b><Badge status={summary.status} /><strong>{summary.source || source || "후보 Source"} → {summary.destination || destination || "후보 Destination"}</strong><span>{summary.service || `${protocol} / ${port || "ANY"}`}</span></div><div><b>{summary.blockedAt ? `${summary.blockedAt}에서 차단` : "판정 결과"}</b><strong>{summary.primaryReason}</strong>{summary.matchedRule && <span>Matched Rule: {summary.matchedRule} · Action: {summary.action}</span>}{summary.ingressZone && <span>{summary.ingressZone} → {summary.egressZone}</span>}</div><div><b>Configuration 기준 분석</b>{summary.warnings?.slice(0, 3).map((warning, i) => <small key={i}>{warning}</small>)}</div></section>}
       {oneSided && <section className="path-result-list"><header className="path-result-heading"><div className="firewall-buttons">{([["ALL", "전체"], ["PASS", "허용"], ["BLOCK", "차단"], ["ATTENTION", "주의"]] as const).map(([key, label]) => <button key={key} aria-pressed={filter === key} onClick={() => { setFilter(key); setOpenedGroup(null); setSelected(null); }}>{label} {counts[key]}</button>)}</div></header>

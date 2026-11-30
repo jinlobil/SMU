@@ -69,11 +69,11 @@ def test_refresh_is_separate_and_search_stays_available_while_refreshing(tmp_pat
         expect(page.get_by_role('button',name='최신 정보 조회 중...',exact=True)).to_be_disabled()
         expect(page.get_by_role('button',name='분석',exact=True)).to_be_enabled()
         page.get_by_label('Source IP / CIDR / FQDN',exact=True).fill('100.1.1.11')
-        with page.expect_request('**/api/firewall/path-check') as sent:
+        with page.expect_request('**/api/jobs/firewall-path-analysis') as sent:
             page.get_by_role('button',name='분석',exact=True).click()
-        assert sent.value.post_data_json['refresh'] is False
+        assert 'refresh' not in sent.value.post_data_json
         active['value']=False
-        with page.expect_request('**/api/firewall/path-check') as repeated:
+        with page.expect_request('**/api/jobs/firewall-path-analysis') as repeated:
             expect(page.get_by_role('button',name='최신 정보 다시 조회',exact=True)).to_be_enabled()
         assert repeated.value.post_data_json['source']=='100.1.1.11'
         assert len(posts)==1

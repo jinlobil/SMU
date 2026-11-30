@@ -59,7 +59,9 @@ def test_zero_snapshot_refresh_uses_online_collector_all_four_devices_and_keeps_
     assert not current.configuration.directory.exists()
     # An accidental call into the Snapshot-only reader during refresh must fail.
     monkeypatch.setattr(current,'_snapshot',lambda *args:pytest.fail('refresh used Snapshot-only guard'))
-    assert client.post('/api/firewall/configuration/refresh').status_code==202
+    response=client.post('/api/firewall/configuration/refresh')
+    assert response.status_code==202
+    assert response.json()['data']['progress']['stage']=='STARTING'
     status=finished(client)
     assert all(status['firewalls'][name]['refresh_status']=='success' for name in NAMES)
     assert Counter(calls)==Counter((name,entity) for name in NAMES for entity in ENTITY_NAMES)
@@ -86,15 +88,15 @@ def test_refresh_stage_order_and_analysis_stays_offline_after_bootstrap(native,m
         events.append(('validate',snapshot['metadata']['firewall']))
         return original_validate(snapshot,**kwargs)
     def save(self,path,payload):
-        if path.name not in {'status.json','topology.json'}:events.append(('save',payload['metadata']['firewall']))
+        if path.name in {name.casefold()+'.json' for name in NAMES}:events.append(('save',payload['metadata']['firewall']))
         return original_save(self,path,payload)
-    def index(snapshot):
+    def index(snapshot,**kwargs):
         events.append(('index',snapshot['metadata']['firewall']))
-        return original_index(snapshot)
+        return original_index(snapshot,**kwargs)
     monkeypatch.setattr(module,'validate',validate);monkeypatch.setattr(module,'ConfigurationIndex',index)
     monkeypatch.setattr(RefreshService,'save_json_atomic',save)
     client.post('/api/firewall/configuration/refresh');finished(client)
-    assert events==[(stage,name) for name in NAMES for stage in ('validate','index','save')]
+    assert events==[(stage,name) for name in NAMES for stage in ('validate','save','index')]+[('validate',name) for name in NAMES]
     count=len(calls)
     result=client.post('/api/firewall/path-check',json={'source':'10.0.0.10','destination':'203.0.113.10','protocol':'TCP','port':443}).json()['data']
     assert len(calls)==count

@@ -107,10 +107,11 @@ class SchedulerService:
     TARGETS = {"detections", "inbound", "dlp", "outbound", "endpoints", "organizations", "users", "aws", "learner", "firewall_configuration"}
     LEGACY_DETECTION_TARGETS = {"xdr", "firewall"}
 
-    def __init__(self, root: Path, refresh_service, index_service=None):
+    def __init__(self, root: Path, refresh_service, index_service=None, *, firewall_configuration_refresh=None, firewall_configuration_info=None):
         self.path = root / "runtime/scheduler.json"
         self.refresh = refresh_service
-        self.firewall_configuration_refresh = None
+        self.firewall_configuration_refresh = firewall_configuration_refresh
+        self.firewall_configuration_info = firewall_configuration_info
         self.index = index_service
         self.lock = threading.Lock()
         self.run_lock = threading.Lock()
@@ -123,6 +124,7 @@ class SchedulerService:
             "firewallConfiguration": {"enabled":True,"time":"03:00","timezone":"Asia/Seoul","lastAttemptDate":None,"lastSuccessAt":None},
             "phase": "idle", "currentTarget": None, "currentMessage": "대기 중",
         }
+        self._startup_catchup=True
         self._next_run_at: float | None = None
         self._load()
         if self.state["enabled"]:
@@ -190,8 +192,15 @@ class SchedulerService:
         if not daily['enabled'] or 'firewall_configuration' not in self.state['targets']:return None
         hour,minute=map(int,daily['time'].split(':'))
         when=now.replace(hour=hour,minute=minute,second=0,microsecond=0)
-        if daily.get('lastAttemptDate')==now.date().isoformat():when+=timedelta(days=1)
+        if self._firewall_succeeded_today(now) or daily.get('lastAttemptDate')==now.date().isoformat() and not self._startup_catchup:when+=timedelta(days=1)
         return max(now.timestamp(),when.timestamp())
+
+    def _firewall_succeeded_today(self,now):
+        value=self.firewall_configuration_info().get('configuration',{}).get('refreshedAt') if self.firewall_configuration_info else self.state['firewallConfiguration'].get('lastSuccessAt')
+        try:
+            stamp=datetime.fromisoformat(value)
+            return stamp.tzinfo is not None and stamp.astimezone(now.tzinfo).date()==now.date()
+        except (ValueError,TypeError):return False
 
     def _schedule_next(self,preserve_normal=False):
         with self.lock:
@@ -225,7 +234,8 @@ class SchedulerService:
     def _claim_firewall_daily(self):
         with self.lock:
             now=self._now();daily=self.state['firewallConfiguration'];hour,minute=map(int,daily['time'].split(':'))
-            if not daily['enabled'] or (now.hour,now.minute)<(hour,minute) or daily.get('lastAttemptDate')==now.date().isoformat():return False
+            if not daily['enabled'] or self._firewall_succeeded_today(now) or (now.hour,now.minute)<(hour,minute) or daily.get('lastAttemptDate')==now.date().isoformat() and not self._startup_catchup:return False
+            self._startup_catchup=False
             daily['lastAttemptDate']=now.date().isoformat()
             self._persist_locked()
             return True

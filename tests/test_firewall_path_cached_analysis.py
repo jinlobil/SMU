@@ -151,7 +151,7 @@ def test_failed_refresh_preserves_basis_and_reports_stale_without_raw_exception(
     from backend.services.aws_security_group_path import AwsSecurityGroupPathService
     monkeypatch.setattr(AwsSecurityGroupPathService,'check',lambda *args,**kwargs:{'outbound':{'state':'N/A'},'inbound':{'state':'N/A'}})
     current,_=cached(tmp_path,monkeypatch)
-    old=current.configuration.get('Cloud')['checkedAt']
+    old=current.configuration.info()['configuration']['refreshedAt']
     current.configuration.collector=lambda *args:(_ for _ in ()).throw(TimeoutError('credential SECRET'))
     current.configuration.refresh()
     result=current.check('100.1.1.10','203.0.113.10','TCP',443)
