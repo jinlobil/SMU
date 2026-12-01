@@ -19,7 +19,7 @@ def test_no_raw_tables_json_or_expand_all_and_evidence_resets(tmp_path,monkeypat
         assert page.locator('details[open]').count()==0
         page.get_by_text('판정 근거 보기',exact=True).first.click()
         assert page.locator('details[open]').count()==1
-        assert page.locator('.path-evidence').first.is_visible()
+        assert page.locator('.path-detail').first.is_visible()
         assert page.locator('table, pre').count()==0
         page.get_by_role('button',name='분석',exact=True).click()
         expect(page.locator('details[open]')).to_have_count(0)
@@ -81,10 +81,10 @@ def test_service_scope_selection_switches_block_and_pass_path(tmp_path,monkeypat
     result=current.check('100.1.1.10','203.0.113.10','TCP',None)
     with path_browser(result) as page:
         assert page.locator('.path-summary [data-status="WARNING"]').count()==1
-        page.get_by_label('서비스 범위',exact=True).select_option('1')
+        page.locator('.path-service-results .path-card-toggle').nth(1).click()
         assert page.locator('.path-summary [data-status="PASS"]').count()==1
         assert page.locator('.path-progress li[data-status="BLOCK"]').count()==0
-        page.get_by_label('서비스 범위',exact=True).select_option('0')
+        page.locator('.path-service-results .path-card-toggle').nth(0).click()
         assert page.locator('.path-summary [data-status="BLOCK"]').count()==1
         assert page.locator('.path-progress li[data-status="NOT_REACHED"]').count()>0
 

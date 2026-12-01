@@ -138,21 +138,22 @@ def test_browser_keeps_common_network_and_has_no_representative_any_policy(tmp_p
         path=page.get_by_role('region',name='구성 기준 Network Path')
         assert path.is_visible()
         assert path.get_by_text('Hub Firewall',exact=True).is_visible()
-        assert path.get_by_text('AWS',exact=True).is_visible()
+        assert path.get_by_text('AWS SG Inbound',exact=True).is_visible()
         assert '표시 경로: TCP' not in page.locator('body').inner_text()
         if port is None:
             assert page.locator('.path-vertical').count()==0
             assert page.locator('.path-service-results').is_visible()
             assert page.locator('.path-summary').get_by_text('Matched Rule:',exact=False).count()==0
-            page.get_by_label('서비스 범위',exact=True).select_option('1')
+            page.locator('.path-service-results .path-card-toggle').nth(1).click()
             assert path.get_by_text('Hub Firewall',exact=True).is_visible()
         else:
             card=page.locator('.path-vertical-step article').filter(has=page.get_by_role('heading',name='Hub Firewall',exact=True))
             card.get_by_text('판정 근거 보기',exact=True).click()
-            for text in ('적용 정책','Action','Source Zone','Destination Zone','Source','Destination','Service','Ingress Interface','Egress Interface','정책 순서'):
-                assert card.get_by_text(text,exact=True).count()>0
-            assert card.get_by_text(f'TCP/{port}',exact=True).count()>0
-            assert card.get_by_text('현재 Flow와 최초로 일치한 정책',exact=True).is_visible()
+            panel=card.locator('.path-detail')
+            assert panel.locator('.path-detail-header').is_visible()
+            assert panel.locator('.path-detail-flow').get_by_text(f'TCP/{port}',exact=True).is_visible()
+            assert panel.locator('.path-match-matrix > section').count()==3
+            assert '최초로 일치한' in panel.locator('footer').inner_text()
         assert page.locator('table,pre').count()==0
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
 
@@ -167,10 +168,10 @@ def test_browser_groups_stay_compact_until_expanded(tmp_path):
     with path_browser(result,390) as page:
         card=page.locator('.path-vertical-step article').filter(has=page.get_by_role('heading',name='Hub Firewall',exact=True))
         card.get_by_text('판정 근거 보기',exact=True).click()
-        assert card.get_by_text('✓ Local office → 10.41.0.0/24',exact=True).is_visible()
-        assert not card.get_by_text('Other office → 192.0.2.0/24',exact=True).is_visible()
-        card.get_by_text('전체 구성 보기',exact=True).click()
-        assert card.get_by_text('Other office → 192.0.2.0/24',exact=True).is_visible()
+        assert card.get_by_text('Local office',exact=True).first.is_visible()
+        assert not card.get_by_text('Other office',exact=True).is_visible()
+        card.get_by_text('다른 Member +1',exact=True).click()
+        assert card.get_by_text('Other office',exact=True).is_visible()
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
 
 

@@ -36,16 +36,28 @@ def path_browser(result, width=1440):
                 url=route.request.url
                 if url.endswith('/jobs/firewall-path-analysis'):data={'id':'fixture-path-job','status':'queued'}
                 elif url.endswith('/jobs/fixture-path-job'):data={'id':'fixture-path-job','status':'completed','result':result,'progress':{'status':'completed','operation':'path_analysis','stage':'COMPLETED','message':'분석 완료','current':1,'total':1,'updated_at':'2024-01-01T00:00:00+00:00'}}
-                elif url.endswith('/configuration/status'):data={'running':False,'configuration':result.get('configuration',{})}
+                elif url.endswith('/config/theme'):
+                    from backend.services.settings import DEFAULT_THEME
+                    data=DEFAULT_THEME
+                elif url.endswith('/configuration/status'):
+                    configuration=dict(result.get('configuration',{}))
+                    if configuration.get('refreshedAt') and 'T' not in str(configuration['refreshedAt']):configuration['refreshedAt']='2024-01-01T00:00:00+00:00'
+                    data={'running':False,'configuration':configuration}
                 else:data={}
                 route.fulfill(json={'data':data})
             page.route("**/api/**",api)
             page.goto(f"http://127.0.0.1:{server.server_port}/response/firewall-path-check")
-            page.add_style_tag(content="*, *::before, *::after { animation: none !important; transition: none !important; }")
+            page.add_style_tag(content="*, *::before, *::after { animation: none !important; transition: none !important; } .panel, .panel:hover, button, button:hover { transform: none !important; }")
             source = result.get('summary', {}).get('source') or '192.0.2.10'
             destination = result.get('summary', {}).get('destination', '198.51.100.10')
             page.get_by_label('Source IP / CIDR / FQDN', exact=True).fill(source)
             page.get_by_label('Destination IP / CIDR / FQDN', exact=True).fill(destination)
+            request_protocol=result.get('protocol','TCP')
+            if request_protocol in {'TCP','UDP','ICMP','ICMPV6','IP','ANY'}:
+                page.locator('.path-check-form select').first.select_option(request_protocol)
+                if request_protocol in {'TCP','UDP','IP'}:
+                    value=result.get('protocolNumber' if request_protocol=='IP' else 'port')
+                    page.get_by_label('Protocol Number (Optional)' if request_protocol=='IP' else 'Destination Port (Optional)',exact=True).fill(str(value) if value is not None and str(value).isdigit() else '')
             page.get_by_role("button", name="분석", exact=True).dispatch_event("click")
             page.locator(".path-summary, .path-policy-summary").first.wait_for()
             try:
@@ -122,6 +134,6 @@ def test_fqdn_sg_confirmation_shows_only_port_candidates(tmp_path, monkeypatch):
     with path_browser(result) as page:
         assert page.locator(".path-progress").count() == 1
         assert page.get_by_text("hidden port 80", exact=True).count() == 0
-        assert page.get_by_text("Inbound HTTPS", exact=True).count() == 1
+        assert page.get_by_text("Inbound HTTPS", exact=False).count() == 1
         assert page.locator("table, pre").count() == 0
         assert page.get_by_text("PASS · 정책 허용", exact=True).count() == 0
