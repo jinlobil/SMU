@@ -96,8 +96,11 @@ class DynamicPathBuilder:
     def aws_control(self, direction, endpoint, peer_query, context):
         if self.network_only:return True
         if not endpoint:return True
-        if endpoint.get('state')=='IDENTIFIED' and not endpoint.get('instanceId') and endpoint.get('groupsValid') and not endpoint.get('groupIds'):
-            self.aws[direction.lower()]={'kind':'aws_sg','label':'AWS SG '+direction,'direction':direction,'state':'N/A','reason':'Managed ENI에 부착된 SG 없음(명시적 Cache 값)','endpoint':endpoint}
+        if not endpoint.get('eniId') or endpoint.get('state')!='IDENTIFIED':
+            self.emit('topology','AWS Resource Resolve','UNKNOWN',endpoint.get('reason') or 'AWS ENI 연결을 확정할 수 없습니다')
+            return False
+        if endpoint.get('state')=='IDENTIFIED' and endpoint.get('groupsValid') and not endpoint.get('groupIds'):
+            self.aws[direction.lower()]={'kind':'aws_sg','label':'AWS SG '+direction,'direction':direction,'state':'N/A','reason':'ENI에 부착된 SG 없음(명시적 Cache 값)','endpoint':endpoint}
             return True
         peer = self.topology.resolve(peer_query).aws or {'state': 'N/A'}
         value = self.sg._step(direction, endpoint, peer, peer_query, context.protocol, context.port,

@@ -46,7 +46,7 @@ def decide_policy(rows, source, destination, protocol, port, source_zone, destin
             if row.get('_'+side+' Missing Objects') and item[side.lower()+'Match']!='full':item[side.lower()+'_resolver_failed']=True
     matched = policy.get('matchedRule')
     position = (matched or {}).get('position')
-    unresolved = []
+    unresolved = []; unresolved_sides={}
     for item in policy.get('evaluations', []):
         if item.get('status','').casefold() not in {'enable','enabled','활성'}: continue
         if not item['source_zone_match'] or not item['destination_zone_match']: continue
@@ -58,6 +58,7 @@ def decide_policy(rows, source, destination, protocol, port, source_zone, destin
         # An unresolved rule below an already selected rule cannot shadow it.
         if position is not None and item.get('position') is not None and item['position'] > position: continue
         unresolved.append(item['rule'])
+        unresolved_sides[item['rule']]={side for side in ('Source','Destination') if item[side.lower()+'_resolver_failed']}
     if unresolved:
         policy.update(state='unresolved_object', unresolvedRules=unresolved)
     state = policy['state']
@@ -67,7 +68,7 @@ def decide_policy(rows, source, destination, protocol, port, source_zone, destin
               '일치하는 Allow Rule 없음 · 기본 Drop' if state == 'no_matching_rule' else
               'API에 Rule 순서가 없어 상충하는 일치 Rule의 우선순위를 결정할 수 없습니다')
     if state == 'unresolved_object':
-        errors=[message for row in rows if row.get('Rule Name') in unresolved for message in row.get('_Object Resolution Errors',[])]
+        errors=[message for row in rows if row.get('Rule Name') in unresolved for message in row.get('_Object Resolution Errors',[]) if not message.startswith(('Source','Destination')) or any(message.startswith(side) for side in unresolved_sides.get(row.get('Rule Name'),()))]
         status, reason = 'UNKNOWN', '; '.join(dict.fromkeys(errors)) if errors else 'API 결과에 필요한 Rule Object/Service가 없습니다: ' + ', '.join(unresolved)
     elif state == 'no_matching_rule' and any(item['sourceMatch']=='partial' or item['destinationMatch']=='partial' for item in policy.get('evaluations',[])):
         status, reason = 'WARNING', '입력 Network 중 일부 범위만 Rule에 일치합니다 · 허용/차단 범위가 상이합니다'
