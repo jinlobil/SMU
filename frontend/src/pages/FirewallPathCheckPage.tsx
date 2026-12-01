@@ -126,7 +126,8 @@ function NetworkPathView({ plan, steps = [], progress }: { plan: NetworkPlan; st
       const index = cursor + offset;
       for (; cursor <= index; cursor++) appendStep(steps[cursor]);
     } else {
-      nodes.push({ title: hop.kind === "aws_network" ? "AWS SG Inbound" : hop.label, status: specific && stopped ? "NOT_REACHED" : "NEUTRAL", secondary: hop.route?.interface });
+      // Only actual aws_sg decisions create SG nodes. A common AWS attachment is topology.
+      nodes.push({ title: hop.kind === "aws_network" ? "AWS Network" : hop.label, status: specific && stopped ? "NOT_REACHED" : "NEUTRAL", secondary: hop.route?.interface });
     }
   }
   for (; cursor < steps.length; cursor++) appendStep(steps[cursor]);

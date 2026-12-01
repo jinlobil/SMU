@@ -128,12 +128,17 @@ def _action_state(candidate: dict[str, Any]) -> str:
 
 def _query_address_match(network, fqdn, row, side, allow_resolved=False):
     prepared=row.get('_'+side+' Address Index')
-    if not fqdn and prepared is not None:
-        if prepared.contains(network):return {'match':'full','wildcard':bool(prepared.any),'resolverFailed':False}
-        return {'match':'partial' if prepared.find(network) else 'none','wildcard':False,
-            'resolverFailed':bool(row.get(side+' Object','')) and not prepared.prefixes}
     if not fqdn:
-        return address_match_details(network, row.get(f'{side} Object', ''), row.get(f'{side} Resolved', ''), row.get(f'{side.lower()}_wildcard') is True)
+        if prepared is not None:
+            # OR semantics: an established numeric/alias/group match dominates unresolved peers.
+            if prepared.contains(network):return {'match':'full','wildcard':bool(prepared.any),'resolverFailed':False}
+            result={'match':'partial' if prepared.find(network) else 'none','wildcard':False,
+                'resolverFailed':bool(row.get(side+' Object','')) and not prepared.prefixes and not row.get('_'+side+' EmptyGroup')}
+        else:
+            result=address_match_details(network,row.get(side+' Object',''),row.get(side+' Resolved',''),row.get(side.lower()+'_wildcard') is True)
+        if result['match']=='full':return {**result,'resolverFailed':False}
+        pending=row.get('_'+side+' Unresolved FQDNs',row.get('_'+side+' FQDNs',[]))
+        return {**result,'resolverFailed':result['resolverFailed'] or bool(pending) or bool(row.get('_'+side+' Missing Objects'))}
     wildcard = row.get(f'{side.lower()}_wildcard') is True or any(is_wildcard_value(value) for value in row.get(f'{side} Object', '').splitlines())
     matched = wildcard or any(fqdn_matches(fqdn, pattern) for pattern in row.get(f'_{side} FQDNs', []))
     if allow_resolved and network is not None:
@@ -430,10 +435,14 @@ class FirewallPathCheckService:
         with analysis.topology.cache_lock:
             cached=analysis.topology.query_cache.get(key)
         if cached is not None:
-            result=copy.deepcopy(cached);analysis.metrics['cache_hit']=True
+            result=copy.deepcopy(cached);analysis.metrics['cache_hit']=True;analysis.metrics['path_cache_hit_count']=1
         else:
             try:result=analysis.analyze(source_value,destination_value,protocol,port,protocol_number)
-            except Exception:
+            except Exception as exc:
+                if isinstance(exc,TimeoutError):
+                    import logging
+                    fields=('cidr_object_candidates','group_candidates','rule_candidates_before_dedup','rule_candidates_after_dedup','nat_candidates','service_intervals','service_interval_contexts','path_calculation_count','path_cache_hit_count','processed','remaining','known_scope_count','opposite_scope_count')
+                    logging.getLogger('smu.firewall.path').warning('Path analysis bounded failure exception_type=%s metrics=%s elapsed_ms=%.3f',type(exc).__name__,{key:analysis.metrics.get(key,0) for key in fields},(time.perf_counter()-started)*1000)
                 operation.fail('Firewall Path 분석 실패')
                 raise
             analysis.metrics['cache_hit']=False
@@ -458,6 +467,7 @@ class FirewallPathCheckService:
                 result.setdefault('findings',[]).append({'severity':'WARNING','message':message})
                 result['summary'].setdefault('warnings',[]).append(message)
                 if result['summary']['status']=='PASS':result['summary']['status']='WARNING'
+        analysis.metrics['work_units']=operation.work
         analysis.metrics.update(object_lookup_ms=analysis.metrics['object_index_lookup_ms'],service_lookup_ms=analysis.metrics['service_index_lookup_ms'],nat_lookup_ms=analysis.metrics['nat_index_lookup_ms'],total_nat_count=sum(len(index.nat_rows) for index in analysis.indexes.values()))
         result['metrics']={**analysis.metrics,'total_ms':round((time.perf_counter()-started)*1000,3)}
         import logging

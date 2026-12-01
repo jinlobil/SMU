@@ -247,6 +247,11 @@ class ConfigurationIndex:
                     for ref in references:self.interface_rules[ref['Name']].add(i)
             for side in self.sides:
                 self.sides[side].add(row.get(side+' Object','')+'\n'+row.get(side+' Resolved',''),i,row.get(side.lower()+'_wildcard',False))
+                patterns=list(dict.fromkeys([*row.get('_'+side+' FQDNs',[]),*[pattern for name in row.get(side+' Object','').splitlines() for pattern in snapshot.get('fqdnObjects',{}).get(name,[])]]))
+                row['_'+side+' FQDNs']=patterns
+                row['_'+side+' Unresolved FQDNs']=tuple(pattern for pattern in patterns if not snapshot.get('resolvedFqdnAddresses',{}).get(pattern))
+                cached=[ip for pattern in patterns for ip in snapshot.get('resolvedFqdnAddresses',{}).get(pattern,[])]
+                if cached:row[side+' Resolved']='\n'.join([row.get(side+' Resolved',''),*cached])
                 text=row.get(side+' Resolved','')
                 predicate=PrefixIndex();predicate.add(text,0,row.get(side.lower()+'_wildcard',False) or any(is_wildcard_value(value) for value in row.get(side+' Object','').splitlines()));predicate.freeze()
                 row['_'+side+' Address Index']=predicate

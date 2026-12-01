@@ -138,7 +138,7 @@ def test_browser_keeps_common_network_and_has_no_representative_any_policy(tmp_p
         path=page.get_by_role('region',name='구성 기준 Network Path')
         assert path.is_visible()
         assert path.get_by_text('Hub Firewall',exact=True).is_visible()
-        assert path.get_by_text('AWS SG Inbound',exact=True).is_visible()
+        assert path.get_by_text('AWS Network' if port is None or port==443 else 'AWS SG Inbound',exact=True).is_visible()
         assert '표시 경로: TCP' not in page.locator('body').inner_text()
         if port is None:
             assert page.locator('.path-vertical').count()==0
