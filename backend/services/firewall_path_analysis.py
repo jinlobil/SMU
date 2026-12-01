@@ -51,7 +51,7 @@ class PathAnalysis:
         self.dns = {}
         self.aws_data = self.topology.aws_data
         self._service_slices = {}
-        self._path_cache={};self._policy_cache={}
+        self._path_cache={};self._policy_cache={};self._network_paths={}
 
     def snapshot(self, name):
         return self.snapshots.get(name)
@@ -118,7 +118,7 @@ class PathAnalysis:
                 variants.append({'source':s,'destination':d,'summary':pair['summary'],'analysisPath':[],'progress':pair['progress'],'_result':pair});continue
             pair = self.base(s, d, protocol, port, number)
             pair = self.service_analysis(pair, a, b, protocol, number, src[1], dst[1]) if protocol=='ANY' or protocol in {'TCP','UDP'} and port is None or protocol=='IP' and number is None else self.enhance(pair, a, b, protocol, port, number, src[1], dst[1])
-            variants.append({'source':s, 'destination':d, 'summary':pair['summary'], 'analysisPath':pair['analysisPath'], 'details':pair['details'], 'progress':pair['progress'], 'returnPath':pair.get('returnPath'), 'serviceResults':pair.get('serviceResults',[]), '_result':pair})
+            variants.append({'source':s, 'destination':d, 'summary':pair['summary'], 'analysisPath':pair['analysisPath'], 'details':pair['details'], 'progress':pair['progress'], 'networkPath':pair.get('networkPath'),'networkPathVariants':pair.get('networkPathVariants',[]),'serviceVariants':pair.get('serviceVariants',[]), 'returnPath':pair.get('returnPath'), 'serviceResults':pair.get('serviceResults',[]), '_result':pair})
         total = len(sources) * len(destinations)
         signatures = {(item['summary']['status'], tuple((step.get('type'), step.get('firewall'), step.get('ingressZone'), step.get('egressZone'), step.get('status'), (step.get('matchedRule') or {}).get('rule'), step.get('rule'), (step.get('route') or {}).get('network')) for step in item['analysisPath'])) for item in variants}
         if variants:
@@ -313,7 +313,7 @@ class PathAnalysis:
             cases.append({'source':str(src),'destination':str(dst),'sourceNetworks':src_coverage,'destinationNetworks':dst_coverage,
                 'target':'; '.join(src_coverage)+' → '+'; '.join(dst_coverage),
                 'summary':result['summary'],'analysisPath':result['analysisPath'],'progress':result['progress'],
-                'returnPath':result.get('returnPath'),'serviceResults':result.get('serviceResults',[]),'_result':result})
+                'networkPath':result.get('networkPath'),'networkPathVariants':result.get('networkPathVariants',[]),'serviceVariants':result.get('serviceVariants',[]),'returnPath':result.get('returnPath'),'serviceResults':result.get('serviceResults',[]),'_result':result})
         representative=next((case for case in cases if case['summary']['status']=='BLOCK'),cases[0])
         original=(base['source'],base['destination'])
         base.update(representative['_result'])
@@ -547,11 +547,27 @@ class PathAnalysis:
                 pair={**original,'port':start,'summary':{**original['summary'],'service':f'{current} / {start}'}}
                 path=[];packet_port=start
                 for step in original['analysisPath']:
+                    incoming_port=packet_port
                     if step['type']=='dnat' and step.get('translation'):
                         translation={**step['translation'],'originalPort':packet_port}
                         if step.get('nat',{}).get('Translated Service','').casefold() in {'','original'}:translation['translatedPort']=packet_port
                         packet_port=translation.get('translatedPort',packet_port)
                         step={**step,'translation':translation}
+                    evidence=step.get('decisionEvidence')
+                    if evidence and evidence['kind']=='firewall':
+                        from backend.services.firewall_decision_evidence import firewall_evidence
+                        flow={**evidence['flow'],'port':packet_port,'protocol':current,'protocolNumber':num}
+                        evidence=firewall_evidence(self,step['firewall'],flow,step.get('matchedRule'),bool((evidence.get('rule') or {}).get('firstMatchVerified')),evidence['interfaces']['ingress'],evidence['interfaces']['egress'])
+                        step={**step,'decisionEvidence':evidence}
+                    elif evidence:
+                        flow_port=incoming_port if evidence['kind']=='nat' else packet_port
+                        evidence={**evidence,'flow':{**evidence.get('flow',{}),'port':flow_port,'protocol':current}}
+                        if evidence['kind']=='nat':
+                            from backend.services.firewall_decision_evidence import service_condition
+                            row=step.get('nat',{});names=row.get('Original Service','')
+                            resolved='\n'.join(self.snapshots[step['firewall']].get('services',{}).get(name,'') for name in names.splitlines())
+                            evidence['conditions']={**evidence['conditions'],'service':service_condition(self,step['firewall'],names,resolved,current,flow_port,num)}
+                        step={**step,'decisionEvidence':evidence}
                     path.append(step)
                 pair['analysisPath']=path;pair['pathSteps']=path
                 self.metrics['service_path_reused']=self.metrics.get('service_path_reused',0)+1
@@ -559,12 +575,16 @@ class PathAnalysis:
                 pair=self.base(str(source),str(destination),current,start,num)
                 pair=self.enhance(pair,source,destination,current,start,num,source_fqdn,destination_fqdn)
                 evaluated[decision_key]=pair
-            signature=(pair['summary']['status'],tuple((step['type'],step.get('firewall'),step['status'],(step.get('matchedRule') or {}).get('rule'),step.get('rule')) for step in pair['analysisPath']))
+            from backend.services.firewall_network_view import network_signature
+            signature=(network_signature(self.network_path(source,destination,current,start,num)),pair['summary']['status'],tuple((step['type'],step.get('firewall'),step['status'],(step.get('matchedRule') or {}).get('rule'),step.get('rule')) for step in pair['analysisPath']))
             if cases and cases[-1]['protocol']==current and cases[-1]['protocolNumber']==num and cases[-1]['_signature']==signature and start is not None and cases[-1]['toPort']==start-1:
                 cases[-1]['toPort']=end
+                from backend.services.firewall_network_view import _merge_evidence,scope_label
+                label=scope_label(current,[{'fromPort':cases[-1]['fromPort'],'toPort':end}])
+                cases[-1]['analysisPath']=[_merge_evidence([old,new],label) for old,new in zip(cases[-1]['analysisPath'],pair['analysisPath'])]
             else:
                 cases.append({'protocol':current,'fromPort':start,'toPort':end,'protocolNumber':num,'protocolNumbers':numbers if current=='IP' else [],'summary':pair['summary'],
-                    'analysisPath':pair['analysisPath'],'progress':pair['progress'],'returnPath':pair.get('returnPath'),'_signature':signature,'_result':pair})
+                    'analysisPath':pair['analysisPath'],'networkPath':self.network_path(source,destination,current,start,num),'progress':pair['progress'],'returnPath':pair.get('returnPath'),'_signature':signature,'_result':pair})
         # Group IP protocol numbers with identical outcomes without losing coverage.
         merged=[]
         for case in cases:
@@ -580,6 +600,7 @@ class PathAnalysis:
         base.update(representative['_result'])
         base['source'],base['destination']=original_endpoints
         base['protocol'],base['port'],base['protocolNumber']=original_service
+        usages={(case['_result'].get('endpoints',{}).get('destination') or {}).get('usage') for case in merged}
         for case in merged:case.pop('_result',None)
         base.update(summary=copy.deepcopy(representative['summary']),analysisPath=representative['analysisPath'],progress=representative['progress'],serviceResults=merged,mode='PATH')
         states={case['summary']['status'] for case in merged}
@@ -589,17 +610,54 @@ class PathAnalysis:
             base['summary'].update(status='WARNING',primaryReason='서비스 분석 한도 1024개를 초과하여 일부 범위는 미분석입니다' if len(slices)>1024 else '서비스별 결과 상이 · 서비스 범위별 판정 결과를 제공합니다',blockedAt=None,matchedRule=None,action=None,ingressZone=None,egressZone=None,confidence='CONFIRMED')
         elif states=={'BLOCK'}:
             base['summary']['primaryReason']='전체 요청 서비스 범위가 차단됩니다 · '+representative['summary']['primaryReason']
-        base['pathContext']=f"표시 경로: {representative['protocol']} / {representative['fromPort'] if representative['fromPort']==representative['toPort'] else str(representative['fromPort'])+'–'+str(representative['toPort'])}"
+        from backend.services.firewall_network_view import aggregate_network_paths,service_views
+        paths=aggregate_network_paths(merged)
+        base['networkPath']=paths[0]['networkPath'] if len(paths)==1 else None
+        base['networkPathVariants']=paths if len(paths)>1 else []
+        base['serviceVariants']=service_views(merged)
+        base['analysisPath']=[];base['pathSteps']=[];base['policyDecisions']=[]
+        base['path']=[];base['steps']=[];base['firewalls']=[];base['awsSecurityGroups']={}
+        base['forwardPath']={'status':'SERVICE_VARIANTS','hopCount':None}
+        base['policySummary']={'state':'SERVICE_VARIANTS','label':'서비스별 판정 참조'}
+        base['endpoints']={'source':self.topology.resolve(source).public(),'destination':{**self.topology.resolve(destination).public(),'usage':next(iter(usages)) if len(usages)==1 else 'SERVICE_DEPENDENT'}}
+        base['details']={}
+        base['returnPath']={'required':False,'status':'NOT_REACHED','reason':'서비스별 실제 평가에서 확인합니다','hops':[]}
+        base['summary'].update(blockedAt=None,matchedRule=None,action=None,ingressZone=None,egressZone=None)
+        base['pathContext']='공통 Network Path · 서비스별 정책 판정과 별도' if len(paths)==1 else '서비스 조건으로 경로/변환이 변경됨'
+        base['progress']=progress([],base['source']['input'],base['destination']['input'])
         base.setdefault('details',{})['serviceCoverage']={'partitionCount':len(slices),'analyzedCount':min(len(slices),1024)}
         base['summary']['source']=base['source']['input'];base['summary']['destination']=base['destination']['input']
         return base
+
+    def network_path(self,source,destination,protocol,port,number):
+        from backend.services.firewall_packet import DynamicPathBuilder
+        from backend.services.firewall_path_check import service_match_details
+        services=[]
+        for name,index in self.indexes.items():
+            masks=index.nat_service_index.find(protocol,port,number)
+            unknown=[]
+            for i in index.nat_service_index.unknown:
+                row=index.nat_rows[i]
+                unknown.append((i,tuple(service_match_details(protocol,port,row.get('Original Service',''),line,False,number)['serviceMatch'] for line in normalized_service_lines(row.get('_Service Resolved',''),protocol) or [''])))
+            services.append((name,tuple(sorted(masks)),tuple(unknown)))
+        key=(str(source),str(destination),protocol,number,tuple(services))
+        if key not in self._network_paths:
+            base=self.base(str(source),str(destination),protocol,port,number)
+            value=DynamicPathBuilder(self,network_only=True).build(base,source,destination,protocol,port,number)
+            if len(self._network_paths)<1024:self._network_paths[key]=value
+            return value
+        return self._network_paths[key]
 
     def enhance(self, base, source, destination, protocol, port, number, source_fqdn=None, destination_fqdn=None):
         self.operation('DYNAMIC_PATH_ANALYSIS','Dynamic Path 검증')
         from backend.services.firewall_packet import DynamicPathBuilder
         started = time.perf_counter()
         try:
-            return DynamicPathBuilder(self).build(base, source, destination, protocol, port, number, source_fqdn, destination_fqdn)
+            plan=self.network_path(source,destination,protocol,port,number)
+            result=DynamicPathBuilder(self).build(base, source, destination, protocol, port, number, source_fqdn, destination_fqdn)
+            result['networkPath']=plan
+            result['policyDecisions']=result['analysisPath']
+            return result
         finally:
             elapsed=(time.perf_counter()-started)*1000
             self.metrics['path_decision_ms']+=elapsed;self.metrics['dynamic_path_ms']+=elapsed
@@ -754,7 +812,7 @@ class PathAnalysis:
                     result=self.analyze(value if source else target,target if source else value,protocol,port,number,_partition=not unit['wildcard'] or known is not None and known.num_addresses>1)
                     cases.append({'target':target,'coveredNetworks':coverage,'source':value if source else target,'destination':target if source else value,
                         'summary':result['summary'],'analysisPath':result['analysisPath'],'progress':result.get('progress',{}),'returnPath':result.get('returnPath'),
-                        'serviceResults':result.get('serviceResults',[]),'networkResults':result.get('networkResults',[]),'resolvedResults':result.get('resolvedResults',[]),'pathContext':result.get('pathContext'),'details':result.get('details',{})})
+                        'networkPath':result.get('networkPath'),'networkPathVariants':result.get('networkPathVariants',[]),'serviceVariants':result.get('serviceVariants',[]),'serviceResults':result.get('serviceResults',[]),'networkResults':result.get('networkResults',[]),'resolvedResults':result.get('resolvedResults',[]),'pathContext':result.get('pathContext'),'details':result.get('details',{})})
                 except ValueError:cases.append({'target':target,'summary':{'status':'UNKNOWN','primaryReason':'Object에 유효한 주소/FQDN이 없습니다'},'analysisPath':[]})
             states={case['summary']['status'] for case in cases}
             state=next(iter(states)) if len(states)==1 else 'WARNING' if states else 'UNKNOWN'
