@@ -21,7 +21,7 @@ def test_reported_office_vpn_flow_never_matches_default_wan_snat(tmp_path,monkey
     record=nat('SNAT');record.update({'Rule Name':'Default SNAT IPv4','Outbound Interface':'PortB'})
     seoul['natRules']=[record]
     current,_=service(tmp_path,monkeypatch,{'Seoul':seoul,'Cloud':cloud})
-    result=current.check('101.1.3.50','100.1.2.131','TCP',None)
+    result=current.check('101.1.3.50','100.1.2.131','TCP',443)
     assert result['summary']['status']=='BLOCK' and result['summary']['blockedAt']=='Cloud'
     assert result['firewalls'][0]['analysis']['status']=='PASS'
     route=result['firewalls'][0]['routing']['destination']

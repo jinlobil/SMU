@@ -30,7 +30,7 @@ def test_progress_vertical_stepper_responsive_no_horizontal_overflow(tmp_path,mo
     current,_=service(tmp_path,monkeypatch)
     result=current.check('100.1.1.10','203.0.113.10','TCP',443)
     with path_browser(result,width) as page:
-        assert page.get_by_role('navigation',name='패킷 이동 경로').is_visible()
+        assert page.get_by_role('region',name='구성 기준 Network Path').is_visible()
         assert page.locator('.path-progress li[data-status="PASS"]').count()>0
         cards=page.locator('.path-vertical-step article')
         boxes=[cards.nth(i).bounding_box() for i in range(cards.count())]
@@ -44,7 +44,7 @@ def test_progress_vertical_stepper_responsive_no_horizontal_overflow(tmp_path,mo
 def test_block_summary_and_progress_downstream_are_inactive(tmp_path,monkeypatch):
     data=snapshot();data['rules']=[rule('First Drop',action='Drop')];data['routes']=[]
     current,_=service(tmp_path,monkeypatch,{'Cloud':data})
-    result=current.check('100.1.1.10','203.0.113.10','TCP',None)
+    result=current.check('100.1.1.10','203.0.113.10','TCP',443)
     with path_browser(result) as page:
         assert page.locator('.path-summary [data-status="BLOCK"]').count()==1
         assert page.get_by_text('Cloud에서 차단',exact=True).is_visible()

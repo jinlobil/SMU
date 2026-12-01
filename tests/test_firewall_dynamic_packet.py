@@ -371,7 +371,7 @@ def test_browser_renders_only_emitted_wan_path_and_separate_return(tmp_path):
     from test_firewall_path_layout_browser import path_browser
     result=check(service(tmp_path))
     with path_browser(result) as page:
-        assert page.locator('.path-progress li').count()==len(result['progress']['nodes'])
+        assert page.locator('.path-progress li').count()==len(result['networkPath']['hops'])+2
         assert page.get_by_text('Hub Firewall',exact=True).count()==0
         assert page.get_by_label('Return Path',exact=True).is_visible()
         assert not any('Return Route' in value for value in page.locator('.path-progress li b').all_text_contents())
@@ -384,7 +384,7 @@ def test_browser_local_firewall_endpoint_has_no_transit_policy_card(tmp_path):
     with path_browser(result) as page:
         assert page.get_by_role('heading',name='Hub Local Endpoint',exact=True).is_visible()
         assert page.get_by_role('heading',name='Hub Firewall',exact=True).count()==0
-        assert page.locator('.path-progress li').count()==len(result['progress']['nodes'])
+        assert page.locator('.path-progress li').count()==len(result['networkPath']['hops'])+2
 
 
 def test_browser_mini_path_preserves_backend_route_nat_and_gateway_nodes(tmp_path):

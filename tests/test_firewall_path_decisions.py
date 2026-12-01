@@ -23,8 +23,11 @@ def test_any_service_drop_is_block_without_port_and_all_following_not_reached(tm
     data=snapshot();data['rules']=[rule('first Drop',action='Drop'),svc(rule('later allow',order=2),443)]
     result=check(tmp_path,monkeypatch,data,port)
     assert result['summary']['status']=='BLOCK'
+    assert result['summary']['matchedRule'] is None
+    assert result['analysisPath']==[]
+    result=result['serviceResults'][0]
     assert result['summary']['matchedRule']=='first Drop'
-    assert result['serviceResults'][0]['fromPort']==1 and result['serviceResults'][0]['toPort']==65535
+    assert result['fromPort']==1 and result['toPort']==65535
     assert all(step['status']=='NOT_REACHED' for step in result['analysisPath'][1:])
     assert result['progress']['nodes'][-1]['status']=='NOT_REACHED'
     assert all(not link['active'] for link in result['progress']['links'][1:])
@@ -142,10 +145,13 @@ def test_alias_dnat_and_combined_snat_use_configured_names_and_packet(tmp_path,m
     current,_=service(tmp_path,monkeypatch,{'Cloud':data})
     result=current.check('203.0.113.10','192.0.2.20','TCP',None)
     assert result['summary']['status']=='BLOCK'
+    assert result['networkPath']['translations'][0]['kind']=='dnat'
+    assert result['analysisPath']==[]
+    result=result['serviceResults'][0]
     assert result['summary']['ingressZone']=='WAN' and result['summary']['egressZone']=='LAN'
     assert result['summary']['matchedRule']=='WAN to LAN Drop'
     assert result['analysisPath'][0]['type']=='dnat' and result['analysisPath'][0]['status']=='PASS'
-    assert result['details']['destinationOwners'][0]['Parent Interface']=='PortB'
+    assert result['analysisPath'][0]['decisionEvidence']['conditions']['destination']['matchedMembers']
 
 
 def test_return_static_appears_after_forward_checks(tmp_path,monkeypatch):

@@ -28,6 +28,12 @@ function decodePathResult(value: any): any {
   });
   return read(value.root);
 }
+type Member = { name: string; resolved?: string[]; values?: string[]; matched?: boolean };
+type Condition = { objects?: string[]; query?: string; matchType?: string; matched?: boolean; isGroup?: boolean; memberCount?: number; matchedMembers?: Member[]; members?: Member[]; value?: string };
+type DecisionEvidence = { kind: string; flow: { source?: string; destination?: string; peer?: string; protocol?: string; port?: number | null; serviceScope?: string }; rule?: { name: string; action?: string; priority?: number | null; firstMatchVerified?: boolean }; name?: string; phase?: string; direction?: string; interfaces?: { ingress?: string; egress?: string }; conditions?: Record<string, Condition>; conclusion: string; translation?: { original: string; translated: string; object?: string; translatedPort?: number }; groups?: { id: string; name: string }[]; allows?: { group?: string; protocol?: string; fromPort?: number | string; toPort?: number | string; address?: string; addressMatched?: boolean; description?: string }[] };
+type NetworkPlan = { hops: { kind: string; label: string; firewall?: string; certainty: string; reason: string; route?: { network?: string; interface?: string; gateway?: string } }[]; translations: { kind: string; original: string; translated: string; rule: string; serviceConditional: boolean }[]; complete: boolean; source: string; destination: string; resolvedDestination: string };
+type NetworkVariant = { networkPath: NetworkPlan; reason?: string; services: { protocol: string; fromPort: number | null; toPort: number | null }[] };
+type ServiceVariant = { label: string; status: Status; ranges: { fromPort: number | null; toPort: number | null }[]; result: ServiceCase };
 type Status = "PASS" | "BLOCK" | "WARNING" | "UNKNOWN" | "NOT_REACHED";
 type Summary = {
   status: Status; source?: string; destination?: string; service?: string;
@@ -35,6 +41,7 @@ type Summary = {
   ingressZone?: string; egressZone?: string; action?: string; warnings?: string[];
 };
 type Step = {
+  decisionEvidence?: DecisionEvidence;
   type: string; label: string; status: Status; reason: string; firewall?: string;
   ingressZone?: string; egressZone?: string; matchedRule?: { rule: string; action?: string; sourceObject?: string; destinationObject?: string; service?: string } | null;
   action?: string; rule?: string; evidence?: Record<string, string | null>;
@@ -44,7 +51,7 @@ type Step = {
   awsSg?: { direction?: string; state?: string; reason?: string; matches?: { description?: string; ruleId?: string; protocol?: string; fromPort?: number; toPort?: number }[] };
 };
 type Progress = { nodes: { id: string; title: string; type?: string; status: Status; reason: string }[]; links: { from: string; to: string; active: boolean; status: Status }[] };
-type Case = { coveredNetworks?: string[]; returnPath?: { required?: boolean; status: Status; reason: string }; pathContext?: string; target?: string; source?: string; destination?: string; summary: Summary; analysisPath: Step[]; progress?: Progress; serviceResults?: ServiceCase[]; networkResults?: Case[]; resolvedResults?: Case[] };
+type Case = { networkPath?: NetworkPlan | null; networkPathVariants?: NetworkVariant[]; serviceVariants?: ServiceVariant[]; coveredNetworks?: string[]; returnPath?: { required?: boolean; status: Status; reason: string }; pathContext?: string; target?: string; source?: string; destination?: string; summary: Summary; analysisPath: Step[]; progress?: Progress; serviceResults?: ServiceCase[]; networkResults?: Case[]; resolvedResults?: Case[] };
 type ServiceCase = Case & { protocol: string; fromPort: number | null; toPort: number | null; protocolNumber?: number; protocolNumbers?: number[] };
 type Group = { policyCount?: number; miniPath?: Progress; relatedPolicies?: { id: string; rule: string; firewall: string; action: string; service: string }[]; networks?: string[]; fqdns?: string[]; label: string; status: Status; reason: string; site?: string; zone?: string; results: Case[]; publication?: { publishedVia: string; rule: string } };
 type LegacyStep = { kind: string; label: string; firewall?: string; state: string; reason?: string; policy?: { state: string; matchedRule?: Step["matchedRule"] }; routing?: { destination: Step["route"] } };
@@ -62,6 +69,46 @@ function PathProgress({ progress, context }: { progress: Progress; context?: str
     <b>{node.title}</b><small>{labels[node.status]}</small>
   </li>)}</ol></nav>;
 }
+const addressLabel = (value?: string) => (value || "-").replace(/\/(?:32|128)$/, "");
+function ConditionEvidence({ label, condition }: { label: string; condition?: Condition }) {
+  if (!condition) return null;
+  const names = condition.objects?.join("; ") || condition.value;
+  if (!names && !condition.matchedMembers?.length) return null;
+  const matchNames: Record<string, string> = { any: "ANY 조건", host: "Host Object 직접 일치", network: "Network 포함", group_member: "Object Group Member를 통해 일치", interface_alias: "Interface / Alias 주소 일치" };
+  const member = (value: Member) => <>{value.name}{(value.resolved || value.values)?.length ? ` → ${(value.resolved || value.values)!.join("; ")}` : ""}</>;
+  return <section className="path-policy-names"><b>{label}</b><p>{names}</p>
+    {condition.query && <small>현재 조건: {addressLabel(condition.query)}</small>}
+    {condition.matchType && <p>{matchNames[condition.matchType]}</p>}
+    {condition.matched !== undefined && <span>{condition.matched ? "✓ 현재 Flow와 일치" : "일치 근거를 확정하지 못함"}</span>}
+    {condition.matchedMembers?.length ? <><p>현재 Flow와 일치한 {label === "Service" ? "Service" : "Member"}</p><ul>{condition.matchedMembers.slice(0, 3).map((value, i) => <li key={i}>✓ {member(value)}</li>)}</ul>{condition.matchedMembers.length > 3 && <small>외 {condition.matchedMembers.length - 3}개 일치</small>}</> : null}
+    {condition.isGroup && <><small>Group {label === "Service" ? "Service" : "Member"} {condition.memberCount}개</small><details><summary>전체 구성 보기</summary><ul>{condition.members?.map((value, i) => <li key={i}>{member(value)}</li>)}</ul></details></>}
+  </section>;
+}
+function DecisionExplanation({ value }: { value: DecisionEvidence }) {
+  const service = value.flow.serviceScope || `${value.flow.protocol || "ANY"}/${value.flow.port ?? "ANY"}`;
+  return <section aria-label="정리된 판정 근거"><dl className="path-evidence">
+    <div><dt>현재 Source</dt><dd>{addressLabel(value.flow.source)}</dd></div><div><dt>현재 Destination</dt><dd>{addressLabel(value.flow.destination)}</dd></div><div><dt>현재 Service</dt><dd>{service}</dd></div>
+    {value.rule && <><div><dt>적용 정책</dt><dd>{value.rule.name}</dd></div>{value.rule.action && <div><dt>Action</dt><dd>{value.rule.action}</dd></div>}{value.rule.priority != null && <div><dt>정책 순서</dt><dd>Rule #{value.rule.priority}</dd></div>}<div><dt>적용 순서 확인</dt><dd>{value.rule.firstMatchVerified ? "현재 Flow와 최초로 일치한 정책" : "최초 적용 순서 미확정"}</dd></div></>}
+    {value.interfaces?.ingress && <div><dt>Ingress Interface</dt><dd>{value.interfaces.ingress}</dd></div>}{value.interfaces?.egress && <div><dt>Egress Interface</dt><dd>{value.interfaces.egress}</dd></div>}
+    {value.kind === "nat" && <><div><dt>적용 NAT</dt><dd>{value.name} · {value.phase}</dd></div><div><dt>Original</dt><dd>{value.translation?.original}</dd></div><div><dt>Translated Object</dt><dd>{value.translation?.object}</dd></div><div><dt>Translated Address</dt><dd>{value.translation?.translated}</dd></div></>}
+    {value.groups?.length ? <div><dt>Security Group</dt><dd>{value.groups.map(group => group.name).join("; ")}</dd></div> : null}
+    {value.flow.peer && <div><dt>{value.direction === "Outbound" ? "Peer Destination" : "Peer Source"}</dt><dd>{addressLabel(value.flow.peer)}</dd></div>}
+  </dl>
+  <ConditionEvidence label="Source Zone" condition={value.conditions?.sourceZone} /><ConditionEvidence label="Destination Zone" condition={value.conditions?.destinationZone} />
+  <ConditionEvidence label="Source" condition={value.conditions?.source} /><ConditionEvidence label="Destination" condition={value.conditions?.destination} /><ConditionEvidence label="Service" condition={value.conditions?.service} />
+  {value.allows?.map((rule, i) => <section className="path-policy-names" key={i}><b>{rule.group}</b>{rule.description && <p>{rule.description}</p>}<p>{rule.protocol} / {rule.fromPort === rule.toPort ? rule.fromPort : `${rule.fromPort}–${rule.toPort}`}</p><p>{rule.address}</p>{rule.addressMatched && <small>✓ 현재 Flow의 주소 범위 일치</small>}</section>)}
+  <p>{value.conclusion}</p></section>;
+}
+function NetworkPathView({ plan, steps = [] }: { plan: NetworkPlan; steps?: Step[] }) {
+  const blocked = steps.some(step => step.status === "BLOCK");
+  return <section className="panel path-progress" aria-label="구성 기준 Network Path"><h3>Network Path</h3><p>Route / Next Hop / Interface 기준 구성 경로 · 정책 통과 여부는 아래 서비스별 판정에서 확인합니다.</p><ol>
+    <li><b>Source</b><small>{addressLabel(plan.source)}</small></li>
+    {plan.hops.map((hop, i) => {
+      const evaluated = steps.find(step => step.firewall === hop.firewall && (hop.kind === "network_firewall" ? step.type === "firewall" : step.type === hop.kind));
+      return <li key={i} data-status={evaluated?.status || (blocked ? "NOT_REACHED" : undefined)}><b>{hop.label}</b><small>{evaluated ? labels[evaluated.status] : blocked ? "차단 이후 정책 미평가" : hop.certainty === "known" ? "구성 경로 확인" : "경로 정보 부족"}</small>{hop.route?.interface && <small>{hop.route.interface}</small>}</li>;
+    })}<li><b>Destination</b><small>{addressLabel(plan.destination)}</small></li>
+  </ol>{!plan.complete && <p>Snapshot에서 확인되는 구간까지만 표시합니다. 이후 경로를 추정하지 않습니다.</p>}</section>;
+}
 function StepCard({ step }: { step: Step }) {
   const evidence = step.evidence || (step.awsSg ? { Direction: step.awsSg.direction || step.label, Rule: step.awsSg.matches?.map(item => item.description || item.ruleId).filter(Boolean).join("; ") || "-" } : {});
   return <li className="path-vertical-step" data-status={step.status}><article className="panel">
@@ -72,7 +119,7 @@ function StepCard({ step }: { step: Step }) {
       {step.route && ["route", "return_route"].includes(step.type) && <div className="path-facts"><span>{step.route.routeType || "Static"} <b>{step.route.network}</b></span><span>Interface <b>{step.route.interface || "-"}</b> / Zone <b>{step.route.zone || "-"}</b></span>{step.route.gateway && <span>Gateway <b>{step.route.gateway}</b></span>}</div>}
       {step.gateway && <p>{step.gateway["Gateway IP"]} · {step.gateway.Type} · Weight {step.gateway.Weight || "-"} · 설정 기준</p>}
       {(!step.translation || step.status !== "PASS") && <p>{step.reason}</p>}
-      {Object.keys(evidence).length > 0 && <details><summary>판정 근거 보기</summary><dl className="path-evidence">{Object.entries(evidence).filter(([, value]) => value).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl></details>}
+      {step.decisionEvidence ? <details><summary>판정 근거 보기</summary><DecisionExplanation value={step.decisionEvidence} /></details> : Object.keys(evidence).length > 0 && <details><summary>판정 근거 보기</summary><dl className="path-evidence">{Object.entries(evidence).filter(([, value]) => value).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl></details>}
     </>}
   </article></li>;
 }
@@ -224,11 +271,11 @@ export function FirewallPathCheckPage() {
         <div className="path-expanded-flow">
         {oneSided && (outerScope?.resolvedResults?.length || 0) > 1 ? <section className="panel path-service-results"><h2>Resolve IP별 판정</h2><label>Resolve IP<select aria-label="Resolve IP" value={resolved ? outerScope!.resolvedResults!.indexOf(resolved) : -1} onChange={event => { setResolved(outerScope!.resolvedResults?.[Number(event.target.value)] || null); setNetwork(null); setService(null); }}><option value={-1}>전체 IP 요약</option>{outerScope!.resolvedResults!.map((item, i) => <option key={i} value={i}>{item.source} → {item.destination} · {labels[item.summary.status]}</option>)}</select></label></section> : null}
         {scope?.networkResults?.length ? <section className="panel path-service-results"><h2>Network별 판정</h2><label>Network 범위<select aria-label="Network 범위" value={network ? scope.networkResults.indexOf(network) : -1} onChange={event => { setNetwork(scope.networkResults?.[Number(event.target.value)] || null); setService(null); }}><option value={-1}>전체 범위 요약</option>{scope.networkResults.map((item, i) => <option key={i} value={i}>{item.target} · {labels[item.summary.status]}</option>)}</select></label></section> : null}
-        {!oneSided && view.progress && <PathProgress progress={view.progress} context={view.pathContext} />}
-        {(parent?.serviceResults?.length || 0) > 1 ? <section className="panel path-service-results"><h2>서비스별 판정</h2><label>서비스 범위<select aria-label="서비스 범위" value={service ? parent!.serviceResults!.indexOf(service) : -1} onChange={event => setService(parent!.serviceResults?.[Number(event.target.value)] || null)}><option value={-1}>전체 범위 요약</option>{parent!.serviceResults!.map((item, i) => <option key={i} value={i}>{serviceLabel(item)} · {labels[item.summary.status]}</option>)}</select></label></section> : null}
+        {view.networkPath ? <NetworkPathView plan={view.networkPath} steps={service || !view.serviceVariants?.length ? view.analysisPath : []} /> : view.networkPathVariants?.length ? <section className="panel"><h3>서비스 조건으로 경로/변환이 변경됨</h3>{view.networkPathVariants.map((variant, i) => <details key={i} open={i === 0}><summary>{variant.services.map(item => `${item.protocol}/${item.fromPort === item.toPort ? item.fromPort : `${item.fromPort}–${item.toPort}`}`).join("; ")}</summary><p>{variant.reason}</p><NetworkPathView plan={variant.networkPath} /></details>)}</section> : !oneSided && view.progress && <PathProgress progress={view.progress} context={view.pathContext} />}
+        {parent?.serviceVariants?.length ? <section className="panel path-service-results"><h2>서비스별 정책 판정</h2><label>서비스 범위<select aria-label="서비스 범위" value={service ? parent.serviceVariants.findIndex(item => item.result === service) : -1} onChange={event => setService(parent.serviceVariants?.[Number(event.target.value)]?.result || null)}><option value={-1}>전체 서비스 요약 · 공통 Network Path</option>{parent.serviceVariants.map((item, i) => <option key={i} value={i}>{item.label} · {labels[item.status]}</option>)}</select></label>{!service && <ul>{parent.serviceVariants.map((item, i) => <li key={i}><button onClick={() => setService(item.result)}>{item.label}</button> <Badge status={item.status} /><p>{item.result.summary.primaryReason}</p></li>)}</ul>}</section> : (parent?.serviceResults?.length || 0) > 1 ? <section className="panel path-service-results"><h2>서비스별 판정</h2><label>서비스 범위<select aria-label="서비스 범위" value={service ? parent!.serviceResults!.indexOf(service) : -1} onChange={event => setService(parent!.serviceResults?.[Number(event.target.value)] || null)}><option value={-1}>전체 범위 요약</option>{parent!.serviceResults!.map((item, i) => <option key={i} value={i}>{serviceLabel(item)} · {labels[item.summary.status]}</option>)}</select></label></section> : null}
         {(view.coveredNetworks?.length || 0) > 1 && <details className="panel"><summary>동일한 경로 조건의 주소 범위 {view.coveredNetworks!.length}개</summary><p>{view.coveredNetworks!.join("; ")}</p></details>}
-        <ol className="path-diagram path-vertical" aria-label="패킷 단계별 판정"><li className="path-vertical-step" data-status="PASS"><article className="panel"><h3>Source</h3><p>{view.summary.source || source}</p></article></li>{view.analysisPath.map((step, i) => <StepCard step={step} key={i} />)}<li className="path-vertical-step" data-status={view.progress?.nodes.at(-1)?.status || "UNKNOWN"}><article className="panel"><h3>Destination</h3><Badge status={view.progress?.nodes.at(-1)?.status || "UNKNOWN"} /><p>{view.progress?.nodes.at(-1)?.reason || view.summary.destination || destination}</p></article></li></ol>
-        {view.returnPath && view.returnPath.status !== "NOT_REACHED" && view.returnPath.required !== false && <section className="panel" aria-label="Return Path"><h3>Return Path</h3><Badge status={view.returnPath.status} /><p>{view.returnPath.reason}</p></section>}
+        {(!view.serviceVariants?.length || service) && <><ol className="path-diagram path-vertical" aria-label="패킷 단계별 판정"><li className="path-vertical-step" data-status="PASS"><article className="panel"><h3>Source</h3><p>{view.summary.source || source}</p></article></li>{view.analysisPath.map((step, i) => <StepCard step={step} key={i} />)}<li className="path-vertical-step" data-status={view.progress?.nodes.at(-1)?.status || "UNKNOWN"}><article className="panel"><h3>Destination</h3><Badge status={view.progress?.nodes.at(-1)?.status || "UNKNOWN"} /><p>{view.progress?.nodes.at(-1)?.reason || view.summary.destination || destination}</p></article></li></ol>
+        {view.returnPath && view.returnPath.status !== "NOT_REACHED" && view.returnPath.required !== false && <section className="panel" aria-label="Return Path"><h3>Return Path</h3><Badge status={view.returnPath.status} /><p>{view.returnPath.reason}</p></section>}</>}
         </div><aside className="panel path-decision-panel" aria-label="최종 판단"><h3>{summary?.status === "BLOCK" ? "통신 차단" : "최종 판단"}</h3>{summary && <><Badge status={summary.status} /><dl className="path-evidence"><div><dt>차단 지점</dt><dd>{summary.blockedAt || "-"}</dd></div><div><dt>Matched Rule</dt><dd>{summary.matchedRule || "-"}</dd></div><div><dt>Action</dt><dd>{summary.action || "-"}</dd></div><div><dt>구간</dt><dd>{summary.ingressZone || "-"} → {summary.egressZone || "-"}</dd></div></dl><p>{summary.primaryReason}</p></>}</aside>
       </section>);
   const counts = { ALL: result?.groups?.length || 0, PASS: 0, BLOCK: 0, ATTENTION: 0 };

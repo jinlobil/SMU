@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from backend.services.aws_security_group_path import AwsSecurityGroupPathService, firewall_step, policy_summary
 from backend.services.firewall_path_decisions import decide_policy, progress
 from backend.services.firewall_topology import network
+from backend.services.firewall_decision_evidence import for_firewall, for_nat, for_sg
 
 log = logging.getLogger('smu.firewall.packet')
 
@@ -74,7 +75,8 @@ class ReturnPathAnalyzer:
 class DynamicPathBuilder:
     MAX_HOPS = 64
 
-    def __init__(self, analysis):
+    def __init__(self, analysis, network_only=False):
+        self.network_only=network_only
         self.analysis, self.topology = analysis, analysis.topology
         self.steps, self.results, self.hops = [], [], []
         self.aws = {direction: {'kind': 'aws_sg', 'label': 'AWS SG ' + label, 'direction': label,
@@ -92,6 +94,7 @@ class DynamicPathBuilder:
         return step
 
     def aws_control(self, direction, endpoint, peer_query, context):
+        if self.network_only:return True
         if not endpoint:return True
         if endpoint.get('state')=='IDENTIFIED' and not endpoint.get('instanceId') and endpoint.get('groupsValid') and not endpoint.get('groupIds'):
             self.aws[direction.lower()]={'kind':'aws_sg','label':'AWS SG '+direction,'direction':direction,'state':'N/A','reason':'Managed ENI에 부착된 SG 없음(명시적 Cache 값)','endpoint':endpoint}
@@ -102,7 +105,7 @@ class DynamicPathBuilder:
             rule_rows=[row for gid in endpoint.get('groupIds',[]) for row in self.topology.sg_rules.get((gid,direction=='Outbound'),[])],group_map=self.topology.sg_groups)
         self.aws[direction.lower()] = value
         status = {'PASS': 'PASS', 'FAIL': 'BLOCK'}.get(value['state'], 'UNKNOWN')
-        self.emit('aws_sg', value['label'], status, value['reason'], awsSg=value,
+        self.emit('aws_sg', value['label'], status, value['reason'], awsSg=value, decisionEvidence=for_sg(value,peer_query,context),
             evidence={'ENI': endpoint.get('eniId', ''), 'Instance': endpoint.get('instanceId', ''), 'Direction': direction,
                 'Rule': '; '.join(row.get('description') or row.get('ruleId','') for row in value.get('matches',[]) if value['state']!='PASS' or row.get('match')=='MATCH')})
         return not self.stopped
@@ -148,7 +151,8 @@ class DynamicPathBuilder:
         context.destination_fqdn = None
         context.applied_dnat.append(row['Rule Name'])
         self.emit('dnat', 'DNAT', 'PASS', f'{old} → {target}', firewall=context.firewall, rule=row['Rule Name'], nat=row,
-            translation={'original': str(old), 'translated': str(target), 'originalPort': old_port, 'translatedPort': translated_port})
+            translation={'original': str(old), 'translated': str(target), 'originalPort': old_port, 'translatedPort': translated_port},
+            decisionEvidence=for_nat(self.analysis,context,row,'DNAT',str(old),str(target),old_port,translated_port))
 
     def snat(self, context, snapshot, matched):
         nat, issues, _ = self._nat(context, snapshot, 'SNAT', matched)
@@ -166,7 +170,8 @@ class DynamicPathBuilder:
         context.source_fqdn = None
         context.applied_snat.append(row['Rule Name'])
         self.emit('snat', 'SNAT', 'PASS', f'{old} → {target}', firewall=context.firewall, rule=row['Rule Name'], nat=row,
-            translation={'original': str(old), 'translated': str(translated)})
+            translation={'original': str(old), 'translated': str(translated)},
+            decisionEvidence=for_nat(self.analysis,context,row,'SNAT',str(old),str(translated)))
 
     def published_policy(self,context,endpoint):
         """Alias ownership is not Local Service ownership. Check explicit usage first."""
@@ -213,7 +218,7 @@ class DynamicPathBuilder:
     def hop(self, context):
         name = context.firewall
         snapshot = self.analysis.snapshots.get(name)
-        if not snapshot or 'FirewallRule' in snapshot.get('configurationErrors', {}):
+        if not snapshot or not self.network_only and 'FirewallRule' in snapshot.get('configurationErrors', {}):
             self.emit('configuration', name + ' Configuration', 'UNKNOWN', name + ' Configuration Snapshot 없음/수집 실패 · 최신 정보 다시 조회를 실행하세요', firewall=name)
             return None
         context.hop_count += 1
@@ -238,13 +243,17 @@ class DynamicPathBuilder:
             return None
         endpoint = self.topology.resolve(context.destination)
         if endpoint.owner and endpoint.kind in {'FIREWALL_INTERFACE', 'FIREWALL_ALIAS'} and endpoint.owner['firewall'] == name:
+            if self.network_only:
+                context.forward_status='REACHED'
+                self.emit('network_endpoint',name+' Interface','PASS','구성상 대상 Interface · Local Service 허용 판정과 별도',firewall=name)
+                return None
             published=self.published_policy(context,endpoint)
             if published:
                 context.destination_type='PUBLISHED_ADDRESS'
                 policy,status,reason,zone=published
                 self.emit('published_address',name+' Published Address','PASS','현재 Flow와 일치하는 Alias Transit 정책',firewall=name,destinationType='PUBLISHED_ADDRESS')
                 self.emit('firewall',name+' Firewall',status,reason,firewall=name,ingressZone=context.ingress_zone,egressZone=zone,
-                    matchedRule=policy.get('matchedRule'),action=(policy.get('matchedRule') or {}).get('action'),candidateRules=policy.get('matches',[]))
+                    matchedRule=policy.get('matchedRule'),action=(policy.get('matchedRule') or {}).get('action'),candidateRules=policy.get('matches',[]),decisionEvidence=for_firewall(self.analysis,context,policy))
                 if not self.stopped:self.emit('topology','Published Next Hop','UNKNOWN','Transit 정책은 확인했으나 변환/다음 Hop 주소 자료가 없습니다',firewall=name)
             else:self.local_endpoint(context,endpoint)
             return None
@@ -268,22 +277,27 @@ class DynamicPathBuilder:
                 '동등 우선순위 Route의 Next Hop이 모호합니다' if route.get('ambiguous') else '선택된 Route의 Ingress/Egress Interface/Zone을 식별할 수 없습니다')
             self.emit('route', name + ' Route', 'UNKNOWN', reason, firewall=name, route=route)
             return None
-        rows = self.analysis.policy_candidates(snapshot,context.source,context.destination,context.source_fqdn,context.destination_fqdn,context.protocol,context.port,context.protocol_number,context.hop_destination if context.applied_dnat else None)
-        validation_started=time.perf_counter()
-        policy, status, reason = self.analysis.decide_policy(rows, context.source, context.destination, context.protocol, context.port,
-            context.ingress_zone,context.egress_zone,context.protocol_number,context.source_fqdn,context.destination_fqdn,context.hop_destination if context.applied_dnat else None)
-        self.analysis.metrics['policy_validation_ms']+=(time.perf_counter()-validation_started)*1000
-        matched = policy.get('matchedRule')
-        step = self.emit('firewall', name + ' Firewall', status, reason, firewall=name,
-            ingressZone=context.ingress_zone, egressZone=context.egress_zone, matchedRule=matched,
-            action=(matched or {}).get('action'), candidateRules=policy.get('matches', []), route=route,
-            confidence='CONFIRMED', natStatus='NOT_REQUIRED', natDecision='NAT_NOT_REQUIRED', evidence={'Ingress Interface': (context.ingress or {}).get('Name', ''), 'Egress Interface': (context.egress or {}).get('Name', '')})
-        result = {'firewall': name, 'available': True, 'checkedAt': snapshot.get('checkedAt', ''),
-            'expectedZones': {'source': context.ingress_zone, 'destination': context.egress_zone}, 'policy': policy,
-            'routing': {'destination': route, 'return': None, 'returnStatus': 'NOT_REACHED'}, 'analysis': step}
-        self.results.append(result)
-        if self.stopped:
-            return None
+        if self.network_only:
+            matched=None
+            step=self.emit('network_firewall',name+' Firewall','PASS','구성 경로 · 서비스 정책 허용 여부와 별도',firewall=name,ingressZone=context.ingress_zone,egressZone=context.egress_zone,route=route)
+        else:
+            rows = self.analysis.policy_candidates(snapshot,context.source,context.destination,context.source_fqdn,context.destination_fqdn,context.protocol,context.port,context.protocol_number,context.hop_destination if context.applied_dnat else None)
+            validation_started=time.perf_counter()
+            policy, status, reason = self.analysis.decide_policy(rows, context.source, context.destination, context.protocol, context.port,
+                context.ingress_zone,context.egress_zone,context.protocol_number,context.source_fqdn,context.destination_fqdn,context.hop_destination if context.applied_dnat else None)
+            self.analysis.metrics['policy_validation_ms']+=(time.perf_counter()-validation_started)*1000
+            matched = policy.get('matchedRule')
+            step = self.emit('firewall', name + ' Firewall', status, reason, firewall=name,
+                ingressZone=context.ingress_zone, egressZone=context.egress_zone, matchedRule=matched,
+                action=(matched or {}).get('action'), candidateRules=policy.get('matches', []), route=route,
+                decisionEvidence=for_firewall(self.analysis,context,policy),
+                confidence='CONFIRMED', natStatus='NOT_REQUIRED', natDecision='NAT_NOT_REQUIRED', evidence={'Ingress Interface': (context.ingress or {}).get('Name', ''), 'Egress Interface': (context.egress or {}).get('Name', '')})
+            result = {'firewall': name, 'available': True, 'checkedAt': snapshot.get('checkedAt', ''),
+                'expectedZones': {'source': context.ingress_zone, 'destination': context.egress_zone}, 'policy': policy,
+                'routing': {'destination': route, 'return': None, 'returnStatus': 'NOT_REACHED'}, 'analysis': step}
+            self.results.append(result)
+            if self.stopped:
+                return None
         self.hops.append({'firewall': name, 'source': context.source, 'ingress': context.ingress})
         self.emit('route', name + ' ' + route['routeType'] + ' Route', 'PASS',
             f"{route['network']} → {route.get('interface', '')}", firewall=name, route=route)
@@ -376,6 +390,24 @@ class DynamicPathBuilder:
         return self.complete(base, context)
 
     def complete(self, base, context):
+        if self.network_only:
+            hops=[];translations=[]
+            for step in self.steps:
+                if step['type'] in {'dnat','snat'}:
+                    row=step.get('nat',{})
+                    translations.append({'kind':step['type'],'firewall':step.get('firewall'),'rule':step.get('rule'),
+                        'original':step['translation']['original'],'translated':step['translation']['translated'],
+                        'translatedService':row.get('Translated Service') or 'Original',
+                        'fixedPort':step['translation'].get('translatedPort') if row.get('Translated Service','').casefold() not in {'','original'} else None,
+                        'serviceConditional':bool(row.get('Original Service')) and row.get('Original Service','').casefold() not in {'any','all','*'}})
+                    continue
+                hops.append({'kind':step['type'],'label':step['label'],'firewall':step.get('firewall'),
+                    'route':step.get('route'),'reason':step['reason'],'certainty':'known' if step['status']=='PASS' else 'unknown'})
+            if context.forward_status=='REACHED' and self.topology.resolve(context.destination).aws:
+                hops.append({'kind':'aws_network','label':'AWS','reason':'Cache의 ENI/Network 연결 · SG 판정 별도','certainty':'known'})
+            return {'hops':hops,'translations':translations,'complete':context.forward_status=='REACHED',
+                'source':str(context.original_source),'destination':str(context.original_destination),
+                'resolvedDestination':str(context.destination),'basis':'configuration_routes','policyIndependent':True}
         from backend.services.firewall_path_analysis import _summary
         return_path = ReturnPathAnalyzer(self.topology).analyze(self.hops) if context.forward_status == 'REACHED' else {'status': 'NOT_REACHED', 'reason': 'Forward Path 미완료', 'hops': []}
         for hop in return_path['hops']:
