@@ -28,6 +28,7 @@ from backend.services.detections import DetectionService
 from backend.services.email_security import EmailSecurityService
 from backend.services.transfers import TransferService
 from backend.services.timeline import TimelineService
+from backend.services.event_display_exceptions import EventDisplayExceptionService
 from backend.services.timeline_export import TimelineExportService
 from backend.services.sensitive import SensitiveService
 from backend.services.dashboard import DashboardService
@@ -320,6 +321,19 @@ def get_firewall_configuration() -> dict:
     return {"success": True, "data": {"firewalls": firewall_service.public_configurations()}}
 
 
+@app.get("/api/firewall/configuration/generations")
+def configuration_generations():
+    from backend.services.firewall_configuration_diff import ConfigurationDiff
+    return {"success":True,"data":ConfigurationDiff(firewall_path_check_service.configuration.directory).generations()}
+
+
+@app.get("/api/firewall/configuration/diff")
+def configuration_diff(before: str,after: str):
+    from backend.services.firewall_configuration_diff import ConfigurationDiff
+    try:return {"success":True,"data":ConfigurationDiff(firewall_path_check_service.configuration.directory).compare(before,after)}
+    except ValueError as exc:return error_response(str(uuid.uuid4()),"INVALID_SNAPSHOT",str(exc),400)
+
+
 @app.get("/api/firewall/configuration/status")
 def firewall_configuration_status() -> dict:
     return {"success":True,"data":firewall_path_check_service.configuration.info()}
@@ -538,10 +552,17 @@ def test_integration(integration_id: str) -> dict:
     return {"success": True, "data": data}
 
 
+def save_display_exception(payload,item_id=""):
+    service=EventDisplayExceptionService(PROJECT_ROOT)
+    item,changed=service.save(payload,item_id)
+    service.reconcile(changed)
+    return item
+
+
 @app.get("/api/config/exceptions/{kind}")
 def list_exceptions(kind: str) -> dict:
     try:
-        data = exception_service.list(kind)
+        data = EventDisplayExceptionService(PROJECT_ROOT).list() if kind == "events" else exception_service.list(kind)
     except ValueError as exc:
         return error_response(str(uuid.uuid4()), "INVALID_EXCEPTION_TYPE", str(exc), 400)
     return {"success": True, "data": data}
@@ -550,7 +571,7 @@ def list_exceptions(kind: str) -> dict:
 @app.post("/api/config/exceptions/{kind}", status_code=201)
 def create_exception(kind: str, payload: dict = Body()) -> dict:
     try:
-        data = exception_service.save(kind, payload)
+        data = save_display_exception(payload) if kind == "events" else exception_service.save(kind, payload)
     except ValueError as exc:
         return error_response(str(uuid.uuid4()), "INVALID_EXCEPTION", str(exc), 400)
     return {"success": True, "data": data}
@@ -559,7 +580,7 @@ def create_exception(kind: str, payload: dict = Body()) -> dict:
 @app.put("/api/config/exceptions/{kind}/{item_id}")
 def update_exception(kind: str, item_id: str, payload: dict = Body()) -> dict:
     try:
-        data = exception_service.save(kind, payload, item_id)
+        data = save_display_exception(payload,item_id) if kind == "events" else exception_service.save(kind, payload, item_id)
     except KeyError:
         return error_response(str(uuid.uuid4()), "EXCEPTION_NOT_FOUND", "예외 규칙을 찾을 수 없습니다.", 404)
     except ValueError as exc:
@@ -570,7 +591,9 @@ def update_exception(kind: str, item_id: str, payload: dict = Body()) -> dict:
 @app.delete("/api/config/exceptions/{kind}/{item_id}")
 def delete_exception(kind: str, item_id: str) -> dict:
     try:
-        exception_service.delete(kind, item_id)
+        if kind == "events":
+            service=EventDisplayExceptionService(PROJECT_ROOT);changed=service.delete(item_id);service.reconcile(changed)
+        else:exception_service.delete(kind, item_id)
     except KeyError:
         return error_response(str(uuid.uuid4()), "EXCEPTION_NOT_FOUND", "예외 규칙을 찾을 수 없습니다.", 404)
     except ValueError as exc:
@@ -1029,17 +1052,39 @@ def get_transfer(kind: str, record_id: str, start: date, end: date) -> dict:
 
 
 @app.get("/api/timeline")
-def search_timeline(user: str = "", keyword: str = "", sources: str = "Detection,XDR,Email,Outbound Mail,File", offset: int = Query(default=0, ge=0), limit: int = Query(default=250, ge=1, le=500)) -> dict:
+def search_timeline(user: str = "", keyword: str = "", sources: str = "Detection,XDR,Email,Outbound Mail,File", offset: int = Query(default=0, ge=0), limit: int = Query(default=100, ge=1, le=100), cursor: str | None = None) -> dict:
     if not user.strip() and not keyword.strip():
         request_id = str(uuid.uuid4()); return error_response(request_id, "TIMELINE_SEARCH_REQUIRED", "User or keyword is required", 400)
     try:
         selected_sources = {source.strip() for source in sources.split(",") if source.strip()}
         if not selected_sources: raise ValueError("At least one source is required")
-        data = timeline_service.search(user, keyword, selected_sources, offset, limit)
+        data = timeline_service.search(user, keyword, selected_sources, offset, limit, cursor)
     except ValueError as exc:
         request_id = str(uuid.uuid4()); log.error("Timeline query rejected request_id=%s error=%s", request_id, exc)
         return error_response(request_id, "INVALID_TIMELINE_QUERY", str(exc), 400)
     return {"success": True, "data": data}
+
+
+@app.get("/api/timeline/groups/{group_id}")
+def timeline_group(group_id: str,user: str="",keyword: str="",sources: str="File",cursor: str | None=None):
+    try:
+        return {"success":True,"data":timeline_service.group_events(group_id,user,keyword,set(sources.split(",")),cursor)}
+    except ValueError as exc:
+        return error_response(str(uuid.uuid4()),"INVALID_CURSOR",str(exc),400)
+
+
+@app.get("/api/timeline/raw/{event_id}")
+def timeline_raw(event_id: str):
+    try:return {"success":True,"data":timeline_service.raw_event(event_id)}
+    except KeyError:return error_response(str(uuid.uuid4()),"RAW_NOT_FOUND","RAW를 찾을 수 없습니다.",404)
+
+
+@app.post("/api/jobs/timeline-count",status_code=202)
+def timeline_count(payload: dict=Body()):
+    def task(progress):
+        progress("Timeline Count 계산 중")
+        return timeline_service.counts(str(payload.get("user","")),str(payload.get("keyword","")),set(payload.get("sources",[])),payload.get("groups",[]),bool(payload.get("include_totals",True)))
+    return {"success":True,"data":job_manager.create("timeline-count",task)}
 
 
 @app.post("/api/jobs/export/timeline", status_code=202)

@@ -1,0 +1,623 @@
+[
+  {
+    "row_count": 100000,
+    "build_seconds": 17.98505249899972,
+    "queries": [
+      {
+        "user": "",
+        "keyword": "",
+        "search_prepare_ms": 0.725274996511871,
+        "search_index_ms": 1.2508240033639595,
+        "group_fetch_ms": 1.2508240033639595,
+        "preview_fetch_ms": 11.261633997492027,
+        "count_ms": 0,
+        "raw_fetch_ms": 0,
+        "identity_ms": 0,
+        "serialize_ms": 1.9047739988309331,
+        "total_ms": 13.237732997367857,
+        "returned_groups": 100,
+        "returned_preview_events": 500,
+        "query_count": 4,
+        "payload_bytes": 212397
+      },
+      {
+        "user": "",
+        "keyword": "mal",
+        "search_prepare_ms": 0.9166480012936518,
+        "search_index_ms": 2.362341998377815,
+        "group_fetch_ms": 2.362341998377815,
+        "preview_fetch_ms": 38.55786499843816,
+        "count_ms": 0,
+        "raw_fetch_ms": 0,
+        "identity_ms": 0,
+        "serialize_ms": 1.1275510005361866,
+        "total_ms": 41.83685499810963,
+        "returned_groups": 100,
+        "returned_preview_events": 500,
+        "query_count": 5,
+        "payload_bytes": 212494
+      },
+      {
+        "user": "user1",
+        "keyword": "인사",
+        "search_prepare_ms": 0.4985390005458612,
+        "search_index_ms": 57.76132999744732,
+        "group_fetch_ms": 57.76132999744732,
+        "preview_fetch_ms": 13.91944300121395,
+        "count_ms": 0,
+        "raw_fetch_ms": 0,
+        "identity_ms": 0,
+        "serialize_ms": 0.426831997174304,
+        "total_ms": 72.17931199920713,
+        "returned_groups": 36,
+        "returned_preview_events": 180,
+        "query_count": 5,
+        "payload_bytes": 78579
+      },
+      {
+        "user": "",
+        "keyword": "101.1",
+        "search_prepare_ms": 0.4821250004169997,
+        "search_index_ms": 37.36858200136339,
+        "group_fetch_ms": 37.36858200136339,
+        "preview_fetch_ms": 27.63269999923068,
+        "count_ms": 0,
+        "raw_fetch_ms": 0,
+        "identity_ms": 0,
+        "serialize_ms": 1.1284329993941355,
+        "total_ms": 65.48340700101107,
+        "returned_groups": 100,
+        "returned_preview_events": 500,
+        "query_count": 5,
+        "payload_bytes": 220664
+      },
+      {
+        "user": "HOST1",
+        "keyword": "",
+        "search_prepare_ms": 0.5291950001264922,
+        "search_index_ms": 391.48587599993334,
+        "group_fetch_ms": 391.48587599993334,
+        "preview_fetch_ms": 107.84423899895046,
+        "count_ms": 0,
+        "raw_fetch_ms": 0,
+        "identity_ms": 0,
+        "serialize_ms": 1.3151889979781117,
+        "total_ms": 499.8593099990103,
+        "returned_groups": 100,
+        "returned_preview_events": 500,
+        "query_count": 5,
+        "payload_bytes": 213002
+      }
+    ],
+    "query_plan": [
+      [
+        6,
+        0,
+        53,
+        "SEARCH e USING COVERING INDEX idx_timeline_source_time (source=? AND visible=?)"
+      ],
+      [
+        13,
+        0,
+        91,
+        "SEARCH l EXISTS USING PRIMARY KEY (event_id=? AND kind=? AND value_id=?)"
+      ],
+      [
+        20,
+        0,
+        0,
+        "LIST SUBQUERY 5"
+      ],
+      [
+        23,
+        20,
+        0,
+        "MATERIALIZE q0"
+      ],
+      [
+        26,
+        23,
+        0,
+        "MERGE (UNION)"
+      ],
+      [
+        28,
+        26,
+        0,
+        "LEFT"
+      ],
+      [
+        31,
+        28,
+        39,
+        "SEARCH timeline_values USING COVERING INDEX sqlite_autoindex_timeline_values_1 (value=?)"
+      ],
+      [
+        41,
+        26,
+        0,
+        "RIGHT"
+      ],
+      [
+        44,
+        41,
+        156,
+        "SCAN timeline_value_fts VIRTUAL TABLE INDEX 64:M1"
+      ],
+      [
+        90,
+        20,
+        118,
+        "SCAN q0"
+      ],
+      [
+        105,
+        0,
+        91,
+        "SEARCH l EXISTS USING PRIMARY KEY (event_id=? AND kind=? AND value_id=?)"
+      ],
+      [
+        112,
+        0,
+        0,
+        "LIST SUBQUERY 7"
+      ],
+      [
+        115,
+        112,
+        0,
+        "MATERIALIZE q1"
+      ],
+      [
+        118,
+        115,
+        0,
+        "MERGE (UNION)"
+      ],
+      [
+        120,
+        118,
+        0,
+        "LEFT"
+      ],
+      [
+        123,
+        120,
+        39,
+        "SEARCH timeline_values USING COVERING INDEX sqlite_autoindex_timeline_values_1 (value=?)"
+      ],
+      [
+        133,
+        118,
+        0,
+        "RIGHT"
+      ],
+      [
+        136,
+        133,
+        156,
+        "SCAN timeline_value_fts VIRTUAL TABLE INDEX 64:M1"
+      ],
+      [
+        182,
+        112,
+        118,
+        "SCAN q1"
+      ]
+    ]
+  },
+  {
+    "row_count": 500000,
+    "build_seconds": 103.05771400699814,
+    "queries": [
+      {
+        "user": "",
+        "keyword": "",
+        "search_prepare_ms": 0.4252699982316699,
+        "search_index_ms": 1.0067229995911475,
+        "group_fetch_ms": 1.0067229995911475,
+        "preview_fetch_ms": 8.114258002024144,
+        "count_ms": 0,
+        "raw_fetch_ms": 0,
+        "identity_ms": 0,
+        "serialize_ms": 1.4651620003860444,
+        "total_ms": 9.546250999846961,
+        "returned_groups": 100,
+        "returned_preview_events": 500,
+        "query_count": 4,
+        "payload_bytes": 212269
+      },
+      {
+        "user": "",
+        "keyword": "mal",
+        "search_prepare_ms": 0.5082330026198179,
+        "search_index_ms": 1.6396499995607883,
+        "group_fetch_ms": 1.6396499995607883,
+        "preview_fetch_ms": 15.071202000399353,
+        "count_ms": 0,
+        "raw_fetch_ms": 0,
+        "identity_ms": 0,
+        "serialize_ms": 1.1938199968426488,
+        "total_ms": 17.21908500257996,
+        "returned_groups": 100,
+        "returned_preview_events": 500,
+        "query_count": 5,
+        "payload_bytes": 212370
+      },
+      {
+        "user": "user1",
+        "keyword": "인사",
+        "search_prepare_ms": 0.45311200301512145,
+        "search_index_ms": 406.86733599795843,
+        "group_fetch_ms": 406.86733599795843,
+        "preview_fetch_ms": 35.07113399973605,
+        "count_ms": 0,
+        "raw_fetch_ms": 0,
+        "identity_ms": 0,
+        "serialize_ms": 0.6886299997859169,
+        "total_ms": 442.3915820007096,
+        "returned_groups": 36,
+        "returned_preview_events": 180,
+        "query_count": 5,
+        "payload_bytes": 78573
+      },
+      {
+        "user": "",
+        "keyword": "101.1",
+        "search_prepare_ms": 0.7727449992671609,
+        "search_index_ms": 304.5050800028548,
+        "group_fetch_ms": 304.5050800028548,
+        "preview_fetch_ms": 32.41963899927214,
+        "count_ms": 0,
+        "raw_fetch_ms": 0,
+        "identity_ms": 0,
+        "serialize_ms": 1.3231209995865356,
+        "total_ms": 337.6974640013941,
+        "returned_groups": 100,
+        "returned_preview_events": 500,
+        "query_count": 5,
+        "payload_bytes": 220653
+      },
+      {
+        "user": "HOST1",
+        "keyword": "",
+        "search_prepare_ms": 0.5547420005314052,
+        "search_index_ms": 2793.7430509991827,
+        "group_fetch_ms": 2793.7430509991827,
+        "preview_fetch_ms": 167.50567900089663,
+        "count_ms": 0,
+        "raw_fetch_ms": 0,
+        "identity_ms": 0,
+        "serialize_ms": 1.4938550011720508,
+        "total_ms": 2961.803472000611,
+        "returned_groups": 100,
+        "returned_preview_events": 500,
+        "query_count": 5,
+        "payload_bytes": 213230
+      }
+    ],
+    "query_plan": [
+      [
+        6,
+        0,
+        53,
+        "SEARCH e USING COVERING INDEX idx_timeline_source_time (source=? AND visible=?)"
+      ],
+      [
+        13,
+        0,
+        91,
+        "SEARCH l EXISTS USING PRIMARY KEY (event_id=? AND kind=? AND value_id=?)"
+      ],
+      [
+        20,
+        0,
+        0,
+        "LIST SUBQUERY 5"
+      ],
+      [
+        23,
+        20,
+        0,
+        "MATERIALIZE q0"
+      ],
+      [
+        26,
+        23,
+        0,
+        "MERGE (UNION)"
+      ],
+      [
+        28,
+        26,
+        0,
+        "LEFT"
+      ],
+      [
+        31,
+        28,
+        39,
+        "SEARCH timeline_values USING COVERING INDEX sqlite_autoindex_timeline_values_1 (value=?)"
+      ],
+      [
+        41,
+        26,
+        0,
+        "RIGHT"
+      ],
+      [
+        44,
+        41,
+        156,
+        "SCAN timeline_value_fts VIRTUAL TABLE INDEX 64:M1"
+      ],
+      [
+        90,
+        20,
+        118,
+        "SCAN q0"
+      ],
+      [
+        105,
+        0,
+        91,
+        "SEARCH l EXISTS USING PRIMARY KEY (event_id=? AND kind=? AND value_id=?)"
+      ],
+      [
+        112,
+        0,
+        0,
+        "LIST SUBQUERY 7"
+      ],
+      [
+        115,
+        112,
+        0,
+        "MATERIALIZE q1"
+      ],
+      [
+        118,
+        115,
+        0,
+        "MERGE (UNION)"
+      ],
+      [
+        120,
+        118,
+        0,
+        "LEFT"
+      ],
+      [
+        123,
+        120,
+        39,
+        "SEARCH timeline_values USING COVERING INDEX sqlite_autoindex_timeline_values_1 (value=?)"
+      ],
+      [
+        133,
+        118,
+        0,
+        "RIGHT"
+      ],
+      [
+        136,
+        133,
+        156,
+        "SCAN timeline_value_fts VIRTUAL TABLE INDEX 64:M1"
+      ],
+      [
+        182,
+        112,
+        118,
+        "SCAN q1"
+      ]
+    ]
+  },
+  {
+    "row_count": 1000000,
+    "build_seconds": 221.18057926300025,
+    "queries": [
+      {
+        "user": "",
+        "keyword": "",
+        "search_prepare_ms": 0.5128399970999453,
+        "search_index_ms": 1.574915000674082,
+        "group_fetch_ms": 1.574915000674082,
+        "preview_fetch_ms": 9.67014200068661,
+        "count_ms": 0,
+        "raw_fetch_ms": 0,
+        "identity_ms": 0,
+        "serialize_ms": 1.405312999850139,
+        "total_ms": 11.757896998460637,
+        "returned_groups": 100,
+        "returned_preview_events": 500,
+        "query_count": 4,
+        "payload_bytes": 212676
+      },
+      {
+        "user": "",
+        "keyword": "mal",
+        "search_prepare_ms": 0.44027299736626446,
+        "search_index_ms": 1.779017002263572,
+        "group_fetch_ms": 1.779017002263572,
+        "preview_fetch_ms": 18.253483998705633,
+        "count_ms": 0,
+        "raw_fetch_ms": 0,
+        "identity_ms": 0,
+        "serialize_ms": 1.748782000504434,
+        "total_ms": 20.47277399833547,
+        "returned_groups": 100,
+        "returned_preview_events": 500,
+        "query_count": 5,
+        "payload_bytes": 212678
+      },
+      {
+        "user": "user1",
+        "keyword": "인사",
+        "search_prepare_ms": 0.4728210005850997,
+        "search_index_ms": 884.2263229998935,
+        "group_fetch_ms": 884.2263229998935,
+        "preview_fetch_ms": 16.201323000132106,
+        "count_ms": 0,
+        "raw_fetch_ms": 0,
+        "identity_ms": 0,
+        "serialize_ms": 0.39561700032209046,
+        "total_ms": 900.9004670006107,
+        "returned_groups": 36,
+        "returned_preview_events": 180,
+        "query_count": 5,
+        "payload_bytes": 78605
+      },
+      {
+        "user": "",
+        "keyword": "101.1",
+        "search_prepare_ms": 0.4871519995504059,
+        "search_index_ms": 491.02068400316057,
+        "group_fetch_ms": 491.02068400316057,
+        "preview_fetch_ms": 30.208402997232042,
+        "count_ms": 0,
+        "raw_fetch_ms": 0,
+        "identity_ms": 0,
+        "serialize_ms": 1.0258500005875248,
+        "total_ms": 521.716238999943,
+        "returned_groups": 100,
+        "returned_preview_events": 500,
+        "query_count": 5,
+        "payload_bytes": 220759
+      },
+      {
+        "user": "HOST1",
+        "keyword": "",
+        "search_prepare_ms": 0.5107270008011255,
+        "search_index_ms": 4994.924947997788,
+        "group_fetch_ms": 4994.924947997788,
+        "preview_fetch_ms": 172.2575349995168,
+        "count_ms": 0,
+        "raw_fetch_ms": 0,
+        "identity_ms": 0,
+        "serialize_ms": 1.2793870009772945,
+        "total_ms": 5167.693209998106,
+        "returned_groups": 100,
+        "returned_preview_events": 500,
+        "query_count": 5,
+        "payload_bytes": 213327
+      }
+    ],
+    "query_plan": [
+      [
+        6,
+        0,
+        53,
+        "SEARCH e USING COVERING INDEX idx_timeline_source_time (source=? AND visible=?)"
+      ],
+      [
+        13,
+        0,
+        91,
+        "SEARCH l EXISTS USING PRIMARY KEY (event_id=? AND kind=? AND value_id=?)"
+      ],
+      [
+        20,
+        0,
+        0,
+        "LIST SUBQUERY 5"
+      ],
+      [
+        23,
+        20,
+        0,
+        "MATERIALIZE q0"
+      ],
+      [
+        26,
+        23,
+        0,
+        "MERGE (UNION)"
+      ],
+      [
+        28,
+        26,
+        0,
+        "LEFT"
+      ],
+      [
+        31,
+        28,
+        39,
+        "SEARCH timeline_values USING COVERING INDEX sqlite_autoindex_timeline_values_1 (value=?)"
+      ],
+      [
+        41,
+        26,
+        0,
+        "RIGHT"
+      ],
+      [
+        44,
+        41,
+        156,
+        "SCAN timeline_value_fts VIRTUAL TABLE INDEX 64:M1"
+      ],
+      [
+        90,
+        20,
+        118,
+        "SCAN q0"
+      ],
+      [
+        105,
+        0,
+        91,
+        "SEARCH l EXISTS USING PRIMARY KEY (event_id=? AND kind=? AND value_id=?)"
+      ],
+      [
+        112,
+        0,
+        0,
+        "LIST SUBQUERY 7"
+      ],
+      [
+        115,
+        112,
+        0,
+        "MATERIALIZE q1"
+      ],
+      [
+        118,
+        115,
+        0,
+        "MERGE (UNION)"
+      ],
+      [
+        120,
+        118,
+        0,
+        "LEFT"
+      ],
+      [
+        123,
+        120,
+        39,
+        "SEARCH timeline_values USING COVERING INDEX sqlite_autoindex_timeline_values_1 (value=?)"
+      ],
+      [
+        133,
+        118,
+        0,
+        "RIGHT"
+      ],
+      [
+        136,
+        133,
+        156,
+        "SCAN timeline_value_fts VIRTUAL TABLE INDEX 64:M1"
+      ],
+      [
+        182,
+        112,
+        118,
+        "SCAN q1"
+      ]
+    ]
+  }
+]

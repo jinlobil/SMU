@@ -283,7 +283,11 @@ class SensitiveService:
                     return mapped
         return str(fallback or next((alias for alias in aliases if alias), "None"))
 
-    def file_records(self, sources: set[str], start: date | None = None, end: date | None = None, progress=None) -> list[dict[str, Any]]:
+    def file_records(self, sources: set[str], start: date | None = None, end: date | None = None, progress=None, retain_all=False) -> list[dict[str, Any]]:
+        candidates=[]
+        from backend.services.event_display_exceptions import EventDisplayExceptionService,file_paths
+        display_rules=EventDisplayExceptionService(self.project_root)
+        rules=display_rules.list()["items"]
         latest: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         user_names = self._user_name_index()
         for source, kind in (("DLP", "dlp"), ("Outbound Mail", "outbound")):
@@ -309,12 +313,14 @@ class SensitiveService:
                     user = self._display_user(user_names, fallback_user, *raw_aliases)
                     final = self.transfers.exception_service.finalize(principal=row.get("principal", ""), hostname=row.get("computer", ""), email=row.get("senderEmail", ""), user_name=user, department=row["dept"])
                     item = {"id": f"file-{record_id}-{hashlib.sha1(name.encode()).hexdigest()[:8]}", "source": source, "sourceFile": row.get("_sourceFile", ""), "name": name, "category": category, "keywords": hits, "user": final["user"], "dept": final["dept"], "time": row["time"] if kind == "dlp" else row["date"], "path": value, "event": row["event"] if kind == "dlp" else row["sendResult"], "raw": raw}
+                    candidates.append(item)
+                    if not (retain_all or getattr(self,"retain_index_candidates",False)) and display_rules.excluded(source,file_paths(item),"sensitive",rules):continue
                     key = (normalized_identity(source), normalized_identity(name), normalized_identity(item["dept"]), normalized_identity(item["user"]))
                     if key not in latest or str(item["time"]) > str(latest[key]["time"]):
                         latest[key] = item
                 if progress and record_index % 10000 == 0: progress(f"민감 파일 · {source} {record_index:,}/{len(records):,}건 처리 · 후보 {len(latest):,}건")
             if progress: progress(f"민감 파일 · {source} 분류 완료 · 후보 {len(latest):,}건")
-        return list(latest.values())
+        return candidates if retain_all or getattr(self,"retain_index_candidates",False) else list(latest.values())
 
     def site_records(self, start: date | None = None, end: date | None = None, progress=None) -> list[dict[str, Any]]:
         latest: dict[tuple[str, str, str, str], dict[str, Any]] = {}
@@ -342,6 +348,8 @@ class SensitiveService:
         return list(latest.values())
 
     def query(self, kind: str, category: str, keyword: str, sources: set[str], offset: int, limit: int) -> dict[str, Any]:
+        from backend.services.sensitive_display_index import SensitiveDisplayIndex
+        SensitiveDisplayIndex(self.project_root).reconcile()
         indexed = self._query_index(kind, category, keyword, sources, offset, limit)
         if indexed is not None:
             return indexed

@@ -63,7 +63,7 @@ def test_job_graph_is_restored_without_changing_path_or_service_selection(tmp_pa
         page.route('**/api/jobs/graph-job',lambda route:route.fulfill(json={'data':{'status':'completed','result':pack_path_result(result),'progress':{'status':'completed','operation':'path_analysis','stage':'COMPLETED','message':'분석 완료','current':1,'total':1,'updated_at':'2024-02-10T00:00:00+00:00'}}}))
         page.get_by_role('button',name='분석',exact=True).click()
         expect(page.get_by_role('button',name='분석',exact=True)).to_be_enabled()
-        expect(page.locator('.path-summary')).to_contain_text(result['summary']['primaryReason'])
+        expect(page.locator('.path-summary')).to_contain_text(result['summary'].get('causeSummary',result['summary']['primaryReason']))
         assert page.locator('.path-vertical-step').count()==len(result['analysisPath'])+2
 
 
