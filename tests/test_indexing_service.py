@@ -24,7 +24,9 @@ def test_rebuild_all_creates_search_indexes(tmp_path):
         assert db.execute("SELECT value FROM legacy_data").fetchone()[0] == "keep-me"
     with sqlite3.connect(tmp_path/"cache/index/timeline_index.db") as db:
         assert db.execute("SELECT COUNT(*) FROM timeline_events").fetchone()[0] == 1
-        assert "계약서.pdf" in db.execute("SELECT raw_json FROM timeline_events").fetchone()[0]
+        assert "raw_json" not in {row[1] for row in db.execute("PRAGMA table_info(timeline_events)")}
+    with sqlite3.connect(tmp_path/"cache/index/timeline_raw.db") as db:
+        assert "계약서.pdf" in db.execute("SELECT raw_json FROM timeline_raw").fetchone()[0]
     assert "완료" in messages[-1]
     reader.close()
 
@@ -72,7 +74,7 @@ def test_incremental_update_preserves_older_timeline_rows(tmp_path):
     with sqlite3.connect(tmp_path/"cache/index/timeline_index.db") as db:
         rows = db.execute("SELECT time,user FROM timeline_events ORDER BY time").fetchall()
     assert rows == [("2026-07-20 10:00:00", "old"), ("2026-07-30 11:00:00", "after")]
-    assert any("1/1건" in message for message in messages)
+    assert any("영향 날짜/Group" in message for message in messages)
 
 
 def test_smart_rebuild_skips_unchanged_files_and_indexes_only_changed_file(tmp_path):

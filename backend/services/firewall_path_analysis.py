@@ -19,10 +19,20 @@ def _summary(steps, source, destination, protocol, port, warnings, partial=False
     unknown = next((step for step in reached if step['status'] == 'UNKNOWN'), None)
     status = 'BLOCK' if block else 'UNKNOWN' if unknown or not reached else 'WARNING' if warnings or any(step['status']=='WARNING' for step in reached) else 'PASS'
     reason = block['reason'] if block else unknown['reason'] if unknown else 'Configuration 기준 허용' if status=='PASS' else 'Configuration 기준 분석 완료 · 조건별 결과/경로 차이가 있습니다'
+    first_failure = next((step for step in reached if step['status'] in ('BLOCK','UNKNOWN')),None)
+    cause = 'Configuration 기준으로 Destination까지 허용 경로가 확인되었습니다.' if status == 'PASS' else reason
+    if first_failure:
+        zones = ' → '.join(str(first_failure[key]) for key in ('ingressZone','egressZone') if first_failure.get(key))
+        rule = first_failure.get('matchedRule') or {}
+        rule_name = rule.get('rule') if isinstance(rule,dict) else None
+        order = f"정책 순서 #{rule['position']}" if isinstance(rule,dict) and rule.get('position') is not None else None
+        service = f'{protocol}/{protocol_number if protocol == "IP" and protocol_number is not None else port if port is not None else "ANY"}'
+        details = ' · '.join(str(value) for value in (first_failure.get('firewall') or first_failure.get('label'), zones, service, rule_name, order) if value)
+        cause = details + ': ' + str(first_failure.get('reason','판정 불가'))
     matched = (block or {}).get('matchedRule') or {}
     return {'status':status,'source':source,'destination':destination,
         'service': f'IP / Protocol No. {protocol_number if protocol_number is not None else "ANY"}' if protocol=='IP' else f'{protocol} / {port if port is not None else "ANY"}',
-        'primaryReason':reason,'blockedAt':((block.get('firewall') or block['label']) if block else None),
+        'primaryReason':reason,'causeSummary':cause,'blockedAt':((block.get('firewall') or block['label']) if block else None),
         'matchedRule':matched.get('rule'),'action':(block or {}).get('action'),
         'ingressZone':(block or {}).get('ingressZone'),'egressZone':(block or {}).get('egressZone'),
         'warnings':_unique(warnings),'confidence':'UNKNOWN' if unknown and not block else 'INFERRED' if warnings else 'CONFIRMED'}
@@ -133,6 +143,7 @@ class PathAnalysis:
             summary = copy.deepcopy(variants[0]['summary']); summary['source'], summary['destination'] = source, destination
             if len(signatures) > 1 or len(variants) != total:
                 summary.update(status='WARNING', primaryReason='MIXED RESULT · Resolve IP별 경로/판정 결과가 다릅니다', blockedAt=None, matchedRule=None, action=None, confidence='CONFIRMED')
+                summary['causeSummary']=summary['primaryReason']
                 summary['warnings'] = _unique(summary.get('warnings', []) + ['Resolve IP별 결과를 선택하여 해당 경로를 볼 수 있습니다'])
             base.update(summary=summary, analysisPath=variants[0]['analysisPath'], pathSteps=variants[0]['analysisPath'], pathContext=variants[0]['source']+' → '+variants[0]['destination'], details={'ipResults':variants})
         else:
@@ -327,6 +338,7 @@ class PathAnalysis:
         total=len(sources)*len(destinations)
         if len(states)>1 or len(cases)!=total:
             base['summary'].update(status='WARNING',primaryReason='Network 분석 한도 256개를 초과하여 일부 범위는 미분석입니다' if len(cases)!=total else 'Network 범위별 결과 상이 · 주소 구간별 판정 결과를 제공합니다',blockedAt=None,matchedRule=None,action=None)
+            base['summary']['causeSummary']=base['summary']['primaryReason']
         base['summary'].update(source=original[0]['input'],destination=original[1]['input'])
         base['pathContext']='표시 경로: '+representative['target']
         for case in cases:case.pop('_result',None)
@@ -615,8 +627,10 @@ class PathAnalysis:
         path_signatures={tuple((step['type'],step.get('firewall'),step['status'],(step.get('matchedRule') or {}).get('rule'),step.get('rule')) for step in case['analysisPath']) for case in merged}
         if len(states)>1 or len(path_signatures)>1 or len(slices)>1024:
             base['summary'].update(status='WARNING',primaryReason='서비스 분석 한도 1024개를 초과하여 일부 범위는 미분석입니다' if len(slices)>1024 else '서비스별 결과 상이 · 서비스 범위별 판정 결과를 제공합니다',blockedAt=None,matchedRule=None,action=None,ingressZone=None,egressZone=None,confidence='CONFIRMED')
+            base['summary']['causeSummary']=base['summary']['primaryReason']
         elif states=={'BLOCK'}:
             base['summary']['primaryReason']='전체 요청 서비스 범위가 차단됩니다 · '+representative['summary']['primaryReason']
+            base['summary']['causeSummary']=base['summary']['primaryReason']
         from backend.services.firewall_network_view import aggregate_network_paths,service_views
         paths=aggregate_network_paths(merged)
         base['networkPath']=paths[0]['networkPath'] if len(paths)==1 else None
@@ -920,6 +934,7 @@ class PathAnalysis:
                     combined['networkResults']=variants
                     combined['summary']={**chosen['summary'],'source':value if source else target,'destination':target if source else value}
                     if len(states)>1:combined['summary'].update(status='WARNING',primaryReason='입력 Network 범위별 정책 결과가 다릅니다',blockedAt=None,matchedRule=None,action=None)
+                    if len(states)>1:combined['summary']['causeSummary']=combined['summary']['primaryReason']
                 cases.append(combined)
             states={case['summary']['status'] for case in cases}
             state=next(iter(states)) if len(states)==1 else 'WARNING' if states else 'UNKNOWN'

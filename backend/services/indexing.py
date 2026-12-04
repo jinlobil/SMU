@@ -24,6 +24,7 @@ class IndexService:
         self.directory = project_root / "cache" / "index"
         self.manifest_path = self.directory / "web_index_manifest.json"
         self.sensitive = SensitiveService(project_root)
+        self.sensitive.retain_index_candidates = True
         self.timeline = TimelineService(project_root)
         self.dashboard = DashboardService(project_root)
         self.detections = DetectionService(project_root)
@@ -197,6 +198,7 @@ class IndexService:
         unchanged = len(current) - len(all_changed)
         progress(f"스마트 증분 · 원본 변경 {len(changed):,}개 / 삭제 {len(removed):,}개 / 유지 {unchanged:,}개")
         if metadata_changed or metadata_removed:
+            self.timeline.ensure_index()
             progress(
                 "스마트 증분 · 기준정보/규칙 변경 "
                 f"{len(metadata_changed) + len(metadata_removed):,}개 확인 · 자동 전체 인덱싱 없이 원본 변경분만 계속 처리"
@@ -540,25 +542,17 @@ class IndexService:
     def _build_sensitive(self, files: list[dict], sites: list[dict], progress=lambda _message: None) -> Path:
         self.directory.mkdir(parents=True, exist_ok=True)
         final = self.directory / "app_cache.db"
+        from backend.services.sensitive_display_index import SensitiveDisplayIndex
+        store = SensitiveDisplayIndex(self.root)
         with self._connect(final) as db:
-            for table, records in (("sensitive_files_index", files), ("sensitive_sites_index", sites)):
-                latest_records: dict[str, dict] = {}
-                for record in records:
-                    key = self._sensitive_key(table, record)
-                    if key not in latest_records or str(record.get("time", "")) > str(latest_records[key].get("time", "")):
-                        latest_records[key] = record
-                staging = f"{table}_web_next"
-                db.execute(f"DROP TABLE IF EXISTS {staging}")
-                db.execute(f"CREATE TABLE {staging} (dedupe_key TEXT PRIMARY KEY, source TEXT, category TEXT, event_time TEXT, search_text TEXT, record_json TEXT, source_file TEXT)")
-                items = list(latest_records.items())
-                for offset in range(0, len(items), 5000):
-                    batch = items[offset:offset+5000]
-                    db.executemany(f"INSERT OR REPLACE INTO {staging} VALUES (?,?,?,?,?,?,?)", [(key, r["source"], r["category"], r["time"], json.dumps(r, ensure_ascii=False).lower(), json.dumps({**r, "row": r.get("raw", r)}, ensure_ascii=False), r.get("sourceFile", "")) for key, r in batch])
-                    progress(f"전체 인덱싱 · {table} SQLite 기록 {min(offset+len(batch),len(items)):,}/{len(items):,}건")
-                db.execute(f"DROP TABLE IF EXISTS {table}")
-                db.execute(f"ALTER TABLE {staging} RENAME TO {table}")
-                db.execute(f"CREATE INDEX idx_web_{table}_filter ON {table}(source, category, event_time DESC)")
-                db.execute(f"CREATE INDEX idx_web_{table}_source_file ON {table}(source_file)")
+            for table in ("sensitive_files_index", "sensitive_sites_index"):
+                db.execute(f"CREATE TABLE IF NOT EXISTS {table} (dedupe_key TEXT PRIMARY KEY, source TEXT, category TEXT, event_time TEXT, search_text TEXT, record_json TEXT, source_file TEXT)")
+                if "source_file" not in {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN source_file TEXT DEFAULT ''")
+                db.execute(f"CREATE INDEX IF NOT EXISTS idx_web_{table}_filter ON {table}(source,category,event_time DESC)")
+                db.execute(f"CREATE INDEX IF NOT EXISTS idx_web_{table}_source_file ON {table}(source_file)")
+            for table,records in (("sensitive_files_index",files),("sensitive_sites_index",sites)):
+                store.ingest(db,table,records,full=True)
         return final
 
     def _update_sensitive_range(self, files: list[dict], sites: list[dict], start: date, end: date, progress) -> Path:
@@ -566,20 +560,10 @@ class IndexService:
         if not final.exists():
             message = "증분 인덱싱 중단 · 기존 민감 인덱스가 없습니다. 전체 캐시 인덱싱을 수동 실행하세요."
             progress(message); raise RuntimeError(message)
+        from backend.services.sensitive_display_index import SensitiveDisplayIndex
         with self._connect(final) as db:
-            missing = any("source_file" not in {row[1] for row in db.execute(f"PRAGMA table_info({table})")} for table in ("sensitive_files_index", "sensitive_sites_index"))
-        if missing:
-            message = "증분 인덱싱 중단 · 기존 민감 인덱스 형식이 호환되지 않습니다. 전체 캐시 인덱싱을 수동 실행하세요."
-            progress(message); raise RuntimeError(message)
-        with self._connect(final) as db:
-            for table, records in (("sensitive_files_index", files), ("sensitive_sites_index", sites)):
-                db.execute(f"DELETE FROM {table} WHERE substr(event_time,1,10) BETWEEN ? AND ?", (start.isoformat(), end.isoformat()))
-                latest = {self._sensitive_key(table, record): record for record in records}
-                items = list(latest.items())
-                for offset in range(0, len(items), 5000):
-                    batch = items[offset:offset+5000]
-                    db.executemany(f"INSERT OR REPLACE INTO {table} VALUES (?,?,?,?,?,?,?)", [(key, r["source"], r["category"], r["time"], json.dumps(r, ensure_ascii=False).lower(), json.dumps({**r, "row": r.get("raw", r)}, ensure_ascii=False), r.get("sourceFile", "")) for key, r in batch])
-                    progress(f"증분 인덱싱 · {table} SQLite 반영 {min(offset+len(batch),len(items)):,}/{len(items):,}건")
+            for table,records in (("sensitive_files_index",files),("sensitive_sites_index",sites)):
+                SensitiveDisplayIndex(self.root).ingest(db,table,records,start=start.isoformat(),end=(end+timedelta(days=1)).isoformat())
         return final
 
     @staticmethod
@@ -589,63 +573,19 @@ class IndexService:
         return "|".join((normalized_identity(record.get("source")), normalized_identity(subject),
                          normalized_identity(record.get("dept")), normalized_identity(record.get("user"))))
 
-    def _build_timeline(self, events: list[dict], progress=lambda _message: None) -> Path:
-        self.directory.mkdir(parents=True, exist_ok=True)
-        final = self.directory / "timeline_index.db"
-        fields = ("time", "source", "user", "userId", "dept", "asset", "event", "direction", "peer", "summary", "indicator")
-        staging = "timeline_events_web_next"
-        with self._connect(final) as db:
-            db.execute(f"DROP TABLE IF EXISTS {staging}")
-            db.execute(f"CREATE TABLE {staging} (time TEXT, source TEXT, user TEXT, user_id TEXT, dept TEXT, asset TEXT, event TEXT, direction TEXT, peer TEXT, summary TEXT, indicator TEXT, raw_json TEXT, source_file TEXT)")
-            for offset in range(0, len(events), 5000):
-                batch = events[offset:offset+5000]
-                db.executemany(f"INSERT INTO {staging} VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", [tuple(event.get(key, "") for key in fields) + (json.dumps(event.get("raw", {}), ensure_ascii=False), event.get("sourceFile", "")) for event in batch])
-                progress(f"전체 인덱싱 · 통합 타임라인 SQLite 기록 {min(offset+len(batch),len(events)):,}/{len(events):,}건")
-            db.execute("DROP TABLE IF EXISTS timeline_events")
-            db.execute(f"ALTER TABLE {staging} RENAME TO timeline_events")
-            db.execute("CREATE INDEX idx_web_timeline_time ON timeline_events(time DESC)")
-            db.execute("CREATE INDEX idx_web_timeline_source ON timeline_events(source, time DESC)")
-            db.execute("CREATE INDEX idx_web_timeline_groups ON timeline_events(source, substr(time,1,16), event, time DESC)")
-            db.execute("CREATE INDEX idx_web_timeline_source_file ON timeline_events(source_file)")
-        return final
+    def _build_timeline(self,events,progress=lambda _message:None):
+        progress('전체 인덱싱 · Timeline Search/RAW Store 생성')
+        return self.timeline.store.replace(events,full=True)
 
-    def _update_timeline_range(self, events: list[dict], start: date, end: date, progress) -> Path:
-        final = self.directory / "timeline_index.db"
-        if not final.exists():
-            message = "증분 인덱싱 중단 · 기존 타임라인 인덱스가 없습니다. 전체 캐시 인덱싱을 수동 실행하세요."
-            progress(message); raise RuntimeError(message)
-        fields = ("time", "source", "user", "userId", "dept", "asset", "event", "direction", "peer", "summary", "indicator")
-        with self._connect(final) as db:
-            exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='timeline_events'").fetchone()
-            columns = {row[1] for row in db.execute("PRAGMA table_info(timeline_events)")} if exists else set()
-        if not exists or not {"raw_json", "source_file"}.issubset(columns):
-            message = "증분 인덱싱 중단 · 기존 타임라인 인덱스 형식이 호환되지 않습니다. 전체 캐시 인덱싱을 수동 실행하세요."
-            progress(message); raise RuntimeError(message)
-        with self._connect(final) as db:
-            db.execute("CREATE INDEX IF NOT EXISTS idx_web_timeline_groups ON timeline_events(source, substr(time,1,16), event, time DESC)")
-            exclusive_end = (end + timedelta(days=1)).isoformat()
-            db.execute("DELETE FROM timeline_events WHERE time >= ? AND time < ?", (start.isoformat(), exclusive_end))
-            for offset in range(0, len(events), 5000):
-                batch = events[offset:offset+5000]
-                db.executemany("INSERT INTO timeline_events VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", [tuple(event.get(key, "") for key in fields) + (json.dumps(event.get("raw", {}), ensure_ascii=False), event.get("sourceFile", "")) for event in batch])
-                progress(f"증분 인덱싱 · 통합 타임라인 SQLite 반영 {min(offset+len(batch),len(events)):,}/{len(events):,}건")
-        return final
+    def _update_timeline_range(self,events,start,end,progress):
+        progress('증분 인덱싱 · Timeline 영향 날짜/Group 반영')
+        return self.timeline.store.replace(events,start=start.isoformat(),end=(end+timedelta(days=1)).isoformat())
 
-    def _replace_timeline_file(self, source_file: str, events: list[dict], progress) -> None:
-        fields = ("time", "source", "user", "userId", "dept", "asset", "event", "direction", "peer", "summary", "indicator")
-        with self._connect(self.directory/"timeline_index.db") as db:
-            db.execute("DELETE FROM timeline_events WHERE source_file=?", (source_file,))
-            for offset in range(0, len(events), 5000):
-                batch = events[offset:offset+5000]
-                db.executemany("INSERT INTO timeline_events VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", [tuple(event.get(key, "") for key in fields) + (json.dumps(event.get("raw", {}), ensure_ascii=False), source_file) for event in batch])
-                progress(f"스마트 증분 · Timeline SQLite {min(offset+len(batch),len(events)):,}/{len(events):,}건")
+    def _replace_timeline_file(self,source_file,events,progress):
+        progress('스마트 증분 · Timeline 파일 변경분 반영')
+        self.timeline.store.replace(events,source_file=source_file)
 
     def _replace_sensitive_file(self, table: str, source_file: str, records: list[dict], progress) -> None:
+        from backend.services.sensitive_display_index import SensitiveDisplayIndex
         with self._connect(self.directory/"app_cache.db") as db:
-            db.execute(f"DELETE FROM {table} WHERE source_file=?", (source_file,))
-            for index, record in enumerate(records, 1):
-                key = self._sensitive_key(table, record)
-                existing = db.execute(f"SELECT event_time FROM {table} WHERE dedupe_key=?", (key,)).fetchone()
-                if existing and str(existing[0] or "") > str(record.get("time", "")): continue
-                db.execute(f"INSERT OR REPLACE INTO {table} VALUES (?,?,?,?,?,?,?)", (key, record["source"], record["category"], record["time"], json.dumps(record, ensure_ascii=False).lower(), json.dumps({**record, "row": record.get("raw", record)}, ensure_ascii=False), source_file))
-                if index % 5000 == 0: progress(f"스마트 증분 · {table} SQLite {index:,}/{len(records):,}건")
+            SensitiveDisplayIndex(self.root).ingest(db,table,[{**row,"sourceFile":source_file} for row in records],source_file=source_file)

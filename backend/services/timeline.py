@@ -1,6 +1,5 @@
 import re
 import json
-import sqlite3
 from collections import defaultdict
 from datetime import date
 from pathlib import Path
@@ -75,137 +74,37 @@ class TimelineService:
     def index_path(self) -> Path:
         return self.project_root / "cache" / "index" / "timeline_index.db"
 
-    def indexed_events(self, user: str, keyword: str, sources: set[str]) -> list[dict[str, str]] | None:
-        result = self._indexed_search(user, keyword, sources, 0, 1_000_000)
-        if result is None:
-            return None
-        return [item for group in result["groups"] for item in group["items"]]
+    @property
+    def store(self):
+        from backend.services.timeline_store import TimelineStore
+        if not hasattr(self,'_store'):self._store=TimelineStore(self.project_root,self)
+        return self._store
 
-    def _read_connection(self) -> sqlite3.Connection:
-        uri = f"{self.index_path.resolve().as_uri()}?mode=ro"
-        connection = sqlite3.connect(uri, uri=True, timeout=30)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout=30000")
-        connection.execute("PRAGMA query_only=ON")
-        return connection
+    def ensure_index(self):self.store.ensure()
 
-    def _indexed_search(self, user: str, keyword: str, sources: set[str], offset: int, limit: int) -> dict[str, Any] | None:
-        if not self.index_path.exists():
-            return None
-        clauses, params = self._search_filter(user, keyword, sources)
-        where = " AND ".join(clauses) if clauses else "1 = 1"
-        try:
-            with self._read_connection() as connection:
-                columns = {row[1] for row in connection.execute("PRAGMA table_info(timeline_events)").fetchall()}
-                if not columns:
-                    return None
-                raw_column = "raw_json" if "raw_json" in columns else "'{}'"
-                rows = connection.execute(
-                    f"""SELECT time, source, user, user_id, dept, asset, event, direction, peer, summary,
-                               indicator, {raw_column} FROM timeline_events WHERE {where}
-                        ORDER BY time DESC, rowid DESC""", params,
-                ).fetchall()
-        except sqlite3.Error:
-            return None
-        identities, _aliases = self._identities()
-        return [self._apply_identity({
-            "time": str(row[0] or "None"), "source": str(row[1] or "None"), "user": str(row[2] or "None"),
-            "userId": str(row[3] or "None"), "dept": str(row[4] or "미분류"), "asset": str(row[5] or "None"),
-            "event": str(row[6] or "None"), "direction": str(row[7] or "None"), "peer": str(row[8] or "None"),
-            "summary": str(row[9] or "None"), "indicator": str(row[10] or "None"),
-            "raw": json.loads(row[11]) if row[11] else {},
-        }, identities) for row in rows]
+    def _read_connection(self):return self.store.connection()
 
-    def _search_filter(self, user: str, keyword: str, sources: set[str]) -> tuple[list[str], list[str]]:
-        clauses = []
-        params: list[str] = []
-        if sources:
-            clauses.append(f"source IN ({','.join('?' for _ in sources)})")
-            params.extend(sorted(sources))
-        user_key = normalize_key(user)
-        if user_key:
-            _identities, aliases_by_name = self._identities()
-            terms = {user_key, *aliases_by_name.get(user_key, set())}
-            identity_sql = "LOWER(COALESCE(user,'') || ' ' || COALESCE(user_id,'') || ' ' || COALESCE(dept,'') || ' ' || COALESCE(asset,''))"
-            clauses.append("(" + " OR ".join(f"{identity_sql} LIKE ?" for _ in terms) + ")")
-            params.extend(f"%{term}%" for term in sorted(terms))
-        keyword_key = keyword.strip().lower()
-        if keyword_key:
-            clauses.append("LOWER(COALESCE(time,'') || ' ' || COALESCE(source,'') || ' ' || COALESCE(user,'') || ' ' || COALESCE(user_id,'') || ' ' || COALESCE(dept,'') || ' ' || COALESCE(asset,'') || ' ' || COALESCE(event,'') || ' ' || COALESCE(direction,'') || ' ' || COALESCE(peer,'') || ' ' || COALESCE(summary,'') || ' ' || COALESCE(indicator,'')) LIKE ?")
-            params.append(f"%{keyword_key}%")
-        return clauses, params
+    def _indexed_search(self,user,keyword,sources,offset=0,limit=100,cursor=None):
+        if offset:raise ValueError('Timeline은 Cursor Pagination을 사용합니다.')
+        return self.store.page(user,keyword,sources,cursor,limit)
 
-    def _read_connection(self) -> sqlite3.Connection:
-        uri = f"{self.index_path.resolve().as_uri()}?mode=ro"
-        connection = sqlite3.connect(uri, uri=True, timeout=30)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout=30000")
-        connection.execute("PRAGMA query_only=ON")
-        return connection
+    def indexed_events(self,user,keyword,sources):return self.search_all(user,keyword,sources)
 
-    def _indexed_search(self, user: str, keyword: str, sources: set[str], offset: int, limit: int) -> dict[str, Any] | None:
-        if not self.index_path.exists():
-            return None
-        clauses, params = self._search_filter(user, keyword, sources)
-        where = " AND ".join(clauses) if clauses else "1 = 1"
-        try:
-            with self._read_connection() as connection:
-                table_exists = connection.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='timeline_events'"
-                ).fetchone()
-                if not table_exists:
-                    return None
-                columns = {row[1] for row in connection.execute("PRAGMA table_info(timeline_events)").fetchall()}
-                raw_column = "raw_json" if "raw_json" in columns else "'{}'"
-                bound_row = connection.execute("SELECT MIN(substr(time,1,10)), MAX(substr(time,1,10)) FROM timeline_events WHERE time <> ''").fetchone()
-                index_bounds = (date.fromisoformat(str(bound_row[0])), date.fromisoformat(str(bound_row[1]))) if bound_row and bound_row[0] and bound_row[1] else None
-                total_events = int(connection.execute(f"SELECT COUNT(*) FROM timeline_events WHERE {where}", params).fetchone()[0])
-                total_groups = int(connection.execute(
-                    f"SELECT COUNT(*) FROM (SELECT 1 FROM timeline_events WHERE {where} GROUP BY substr(time,1,16), source, event)", params,
-                ).fetchone()[0])
-                group_rows = connection.execute(
-                    f"""SELECT substr(time,1,16) AS bucket, source, event, COUNT(*) AS count
-                    FROM timeline_events WHERE {where}
-                    GROUP BY bucket, source, event
-                    ORDER BY bucket DESC, source ASC, event ASC LIMIT ? OFFSET ?""",
-                    (*params, limit, offset),
-                ).fetchall()
-                if not group_rows:
-                    return {"groups": [], "pagination": {"offset": offset, "limit": limit, "totalGroups": total_groups, "totalEvents": total_events}, "bounds": index_bounds, "source": "sqlite-index"}
-                group_clauses = []
-                group_params: list[str] = []
-                for group in group_rows:
-                    group_clauses.append("(substr(time,1,16)=? AND source=? AND event=?)")
-                    group_params.extend((str(group["bucket"]), str(group["source"]), str(group["event"])))
-                rows = connection.execute(
-                    f"""WITH selected AS (
-                        SELECT rowid AS timeline_rowid, *,
-                               ROW_NUMBER() OVER (PARTITION BY substr(time,1,16), source, event ORDER BY time DESC, rowid DESC) AS item_rank
-                        FROM timeline_events WHERE {where} AND ({' OR '.join(group_clauses)})
-                    )
-                    SELECT time, source, user, user_id, dept, asset, event, direction, peer, summary, indicator, {raw_column}
-                    FROM selected WHERE item_rank <= 100 ORDER BY time DESC, timeline_rowid DESC""",
-                    (*params, *group_params),
-                ).fetchall()
-        except sqlite3.Error:
-            return None
-        identities, _aliases = self._identities()
-        events = [self._apply_identity(event, identities) for event in [
-            {
-                "time": str(row[0] or "None"), "source": str(row[1] or "None"), "user": str(row[2] or "None"),
-                "userId": str(row[3] or "None"), "dept": str(row[4] or "미분류"), "asset": str(row[5] or "None"),
-                "event": str(row[6] or "None"), "direction": str(row[7] or "None"), "peer": str(row[8] or "None"),
-                "summary": str(row[9] or "None"), "indicator": str(row[10] or "None"), "raw": json.loads(row[11]) if row[11] else {},
-            }
-            for row in rows
-        ]]
-        grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
-        for event in events:
-            grouped[(event["time"][:16], event["source"], event["event"])].append(event)
-        groups = [{"bucket": str(group["bucket"]), "source": str(group["source"]), "event": str(group["event"]),
-                   "count": int(group["count"]), "items": grouped.get((str(group["bucket"]), str(group["source"]), str(group["event"])), [])}
-                  for group in group_rows]
-        return {"groups": groups, "pagination": {"offset": offset, "limit": limit, "totalGroups": total_groups, "totalEvents": total_events}, "bounds": index_bounds, "source": "sqlite-index"}
+    def legacy_raw_map(self):
+        # One migration-time recovery only. Normal list/detail/RAW reads never call collectors.
+        bounds=self.date_bounds()
+        legacy_dates=[]
+        for path in (self.project_root/'cache/mailscreen').glob('*.json'):
+            match=DATE_PATTERN.search(path.name)
+            if match:
+                try:legacy_dates.append(date.fromisoformat(match.group(1)))
+                except ValueError:pass
+        if bounds:legacy_dates.extend(bounds)
+        if not legacy_dates:return {}
+        bounds=(min(legacy_dates),max(legacy_dates))
+        events=self.events_between(*bounds,set(ALL_SOURCES))
+        events.extend(self.event('Outbound Mail',row,raw) for _id,raw,row in self.transfers._collect_outbound_legacy(*bounds)[0])
+        return {self._event_key(event):event.get('raw',{}) for event in events}
 
     def date_bounds(self) -> tuple[date, date] | None:
         dates = []
@@ -257,69 +156,25 @@ class TimelineService:
         identities, _aliases = self._identities()
         finalized = []
         for index, event in enumerate(output, 1):
-            finalized.append(self._apply_identity(event, identities))
+            finalized.append({**self._apply_identity(event, identities),"identityBase":{"user":event.get("user",""),"dept":event.get("dept","")}})
             if progress and index % 25000 == 0: progress(f"통합 타임라인 · 사용자/부서 반영 {index:,}/{len(output):,}건")
         return finalized
 
-    def search(self, user: str, keyword: str, sources: set[str], offset: int = 0, limit: int = 250) -> dict[str, Any]:
-        invalid = sources - ALL_SOURCES
-        if invalid: raise ValueError(f"Unsupported timeline source: {sorted(invalid)}")
-        indexed = self._indexed_search(user, keyword, sources, offset, limit)
-        if indexed is None:
-            user_key = user.strip().lower(); keyword_key = keyword.strip().lower()
-            events = []
-            for event in self.all_events(sources):
-                identity_text = " ".join(event[key] for key in ("user", "userId", "dept", "asset")).lower()
-                full_text = " ".join(str(value) for key, value in event.items() if key != "raw").lower()
-                if user_key and user_key not in identity_text: continue
-                if keyword_key and keyword_key not in full_text: continue
-                events.append(event)
-            data_source = "cache-scan"
-        else:
-            events = [item for group in indexed["groups"] for item in group["items"]]
-            # Indexes made before raw_json was introduced remain readable.  Do
-            # not, however, expose an empty object to the UI: recover the
-            # original record from the cache until the next full rebuild.
-            if any(not event.get("raw") for event in events):
-                page_dates = [date.fromisoformat(event["time"][:10]) for event in events if DATE_PATTERN.match(event.get("time", ""))]
-                raw_events = self.events_between(min(page_dates), max(page_dates), sources) if page_dates else []
-                # Existing legacy index rows retain Raw hydration until a rebuild;
-                # legacy records never enter Current collectors or new indexes.
-                if page_dates and 'Outbound Mail' in sources:
-                    raw_events.extend(self.event('Outbound Mail', row, raw) for _id, raw, row in
-                                      self.transfers._collect_outbound_legacy(min(page_dates), max(page_dates))[0])
-                raw_by_key = {self._event_key(event): event.get("raw", {}) for event in raw_events}
-                for event in events:
-                    if not event.get("raw"):
-                        event["raw"] = raw_by_key.get(self._event_key(event), {})
-            return indexed
-        groups: dict[tuple[str, str, str], list[dict[str, str]]] = defaultdict(list)
-        for event in events:
-            bucket = event["time"][:16] if len(event["time"]) >= 16 else event["time"]
-            groups[(bucket, event["source"], event["event"])].append(event)
-        normalized = [{"bucket": key[0], "source": key[1], "event": key[2], "count": len(items), "items": sorted(items, key=lambda item: item["time"], reverse=True)[:100]} for key, items in groups.items()]
-        normalized.sort(key=lambda group: group["bucket"], reverse=True)
-        return {"groups": normalized[offset:offset + limit], "pagination": {"offset": offset, "limit": limit, "totalGroups": len(normalized), "totalEvents": len(events)}, "bounds": self.date_bounds(), "source": data_source}
+    def search(self,user,keyword,sources,offset=0,limit=100,cursor=None):
+        invalid=sources-ALL_SOURCES
+        if invalid:raise ValueError(f"Unsupported timeline source: {sorted(invalid)}")
+        return self._indexed_search(user,keyword,sources,offset,limit,cursor)
 
-    def search_all(self, user: str, keyword: str, sources: set[str]) -> list[dict[str, Any]]:
-        """Return every event matching the same filters as search, without UI group/item limits."""
-        invalid = sources - ALL_SOURCES
-        if invalid:
-            raise ValueError(f"Unsupported timeline source: {sorted(invalid)}")
-        indexed = self.indexed_events(user, keyword, sources)
-        if indexed is not None:
-            return indexed
-        user_key, keyword_key = user.strip().lower(), keyword.strip().lower()
-        events = []
-        for event in self.all_events(sources):
-            identity_text = " ".join(str(event.get(key, "")) for key in ("user", "userId", "dept", "asset")).lower()
-            full_text = " ".join(str(value) for key, value in event.items() if key != "raw").lower()
-            if user_key and user_key not in identity_text:
-                continue
-            if keyword_key and keyword_key not in full_text:
-                continue
-            events.append(event)
-        return events
+    def counts(self,user,keyword,sources,groups=(),include_totals=True):return self.store.counts(user,keyword,sources,groups,include_totals)
+
+    def group_events(self,group,user,keyword,sources,cursor=None):return self.store.group_page(group,user,keyword,sources,cursor)
+
+    def raw_event(self,event_id):return self.store.raw(event_id)
+
+    def search_all(self,user,keyword,sources):
+        invalid=sources-ALL_SOURCES
+        if invalid:raise ValueError(f"Unsupported timeline source: {sorted(invalid)}")
+        return list(self.store.export_events(user,keyword,sources))
 
     @staticmethod
     def _event_key(event: dict[str, Any]) -> tuple[str, ...]:
