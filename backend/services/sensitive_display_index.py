@@ -41,7 +41,7 @@ class SensitiveDisplayIndex:
     def materialize(self,db,keys):
         for table,key in keys:
             db.execute('DELETE FROM '+table+' WHERE dedupe_key=?',(key,))
-            row=db.execute('SELECT record_json,source_file FROM sensitive_display_records WHERE table_name=? AND dedupe_key=? ORDER BY event_time DESC,record_id DESC LIMIT 1',(table,key)).fetchone()
+            row=db.execute("SELECT record_json,source_file FROM sensitive_display_records WHERE table_name=? AND dedupe_key=? AND (source<>'Outbound Mail' OR instr('/'||lower(replace(COALESCE(source_file,''),char(92),'/')),'/cache/mailscreen/')=0) ORDER BY event_time DESC,record_id DESC LIMIT 1",(table,key)).fetchone()
             if row:
                 record=json.loads(row[0]);db.execute('INSERT INTO '+table+' VALUES (?,?,?,?,?,?,?)',(key,record['source'],record['category'],record['time'],json.dumps(record,ensure_ascii=False).lower(),json.dumps({**record,'row':record.get('raw',record.get('row',record))},ensure_ascii=False),row[1]))
 
@@ -58,3 +58,4 @@ class SensitiveDisplayIndex:
         for record in records:
             key=IndexService._sensitive_key(table,record);keys.add((table,key));self.remember(db,table,record,key)
         self.materialize(db,keys)
+        if full:db.execute("INSERT OR REPLACE INTO sensitive_display_metadata VALUES (?,?)",("complete:"+table,"1"))

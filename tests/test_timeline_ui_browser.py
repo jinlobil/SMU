@@ -25,8 +25,8 @@ def timeline_browser():
    elif '/api/timeline/groups/' in url:
     counts['detail']+=1;pending.append(route);return
    elif '/api/timeline/raw/' in url:counts['raw']+=1;data={'only':'raw'}
-   elif '/api/jobs/timeline-count' in url:counts['count']+=1;data={'id':'count-job','status':'queued'}
-   elif '/api/jobs/count-job' in url:data={'id':'count-job','status':'failed','error':{'message':'count failed'}}
+   elif '/api/jobs/timeline-count' in url:counts['count']+=1;data={'id':'count-'+route.request.post_data_json.get('count_kind','all'),'status':'queued'}
+   elif '/api/jobs/count-' in url:data={'id':'count-job','status':'failed','error':{'message':'count failed'}}
    elif '/api/sensitive/' in url:data={'items':[],'categoryCounts':{},'total':0,'source':'sqlite-index'}
    elif '/api/config/theme' in url:
     from backend.services.settings import DEFAULT_THEME
@@ -43,7 +43,7 @@ def test_preview_progressive_detail_raw_virtualization_and_navigation():
   assert page.locator('.timeline-group').count()<25 and counts['raw']==0
   page.locator('.timeline-card').first.click();page.locator('.timeline-inline-detail button').first.wait_for()
   assert page.locator('.timeline-inline-detail button').count()==6 # five previews plus More
-  page.wait_for_function("document.querySelector('.error-banner')?.textContent.includes('Count')")
+  page.wait_for_function("document.querySelector('.timeline-summary')?.textContent.includes('계산 실패')")
   assert page.locator('.timeline-card').count()>0 # count failure preserves results
   pending.pop().fulfill(json={'success':True,'data':{'items':[item(n) for n in range(5,25)],'next_cursor':None}})
   page.wait_for_function("document.querySelectorAll('.timeline-inline-detail button').length===25")
@@ -51,7 +51,7 @@ def test_preview_progressive_detail_raw_virtualization_and_navigation():
   page.locator('.timeline-raw header button').click();page.evaluate('window.scrollTo(0,900)');page.wait_for_timeout(100)
   page.locator('.sidebar').dispatch_event('mouseenter');page.get_by_role('button',name='Sensitive Files',exact=True).dispatch_event('click');page.get_by_role('button',name='Timeline',exact=True).dispatch_event('click')
   assert page.locator('.timeline-search input').first.input_value()=='tester'
-  assert counts['list']==1 and counts['count']==1
+  assert counts['list']==1 and counts['count']==2
   assert page.evaluate('window.scrollY')>0
 
 
@@ -94,16 +94,16 @@ def test_display_exception_tab_reuses_modal_and_saves_explicit_rule():
 def test_count_completion_while_away_is_retained_without_requery():
  with timeline_browser() as (page,counts,pending,item):
   waiting=[]
-  page.route('**/api/jobs/count-job',lambda route:waiting.append(route))
+  page.route('**/api/jobs/count-*',lambda route:waiting.append(route))
   page.locator('.sidebar').dispatch_event('mouseenter')
   page.get_by_role('button',name='Sensitive Files',exact=True).dispatch_event('click')
   page.wait_for_timeout(500)
   assert waiting
-  waiting.pop().fulfill(json={'data':{'id':'count-job','status':'completed','result':{'totalEvents':2500,'totalGroups':100,'groupCounts':{'g0':25}}}})
+  for route in waiting:route.fulfill(json={'data':{'id':'count-job','status':'completed','result':{'totalEvents':2500,'totalGroups':100,'groupCounts':{}}}})
   page.wait_for_timeout(100)
   page.get_by_role('button',name='Timeline',exact=True).dispatch_event('click')
   page.locator('.timeline-summary').get_by_text('2,500',exact=True).wait_for()
-  assert counts['list']==1 and counts['count']==1
+  assert counts['list']==1 and counts['count']==2
 
 
 @pytest.mark.parametrize('width,height',[(1440,900),(1280,720),(800,500),(390,640),(640,360),(320,240)])
@@ -149,3 +149,50 @@ def test_initialization_status_retry_and_ready_do_not_requery():
   state.update(status='READY',stage='complete',processed=2000,total=2000,message='Timeline 인덱스 준비 완료')
   page.wait_for_function("!document.querySelector('.timeline-search button').disabled")
   assert counts['list']==before
+
+
+def test_group_paint_and_precomputed_count_do_not_wait_for_either_total():
+ with timeline_browser() as (page,counts,pending,item):
+  held_groups=[];held_counts=[];starts=[]
+  page.route('**/api/timeline?*',lambda route:held_groups.append(route))
+  def start(route):
+   kind=route.request.post_data_json['count_kind'];starts.append(kind)
+   route.fulfill(json={'data':{'id':'slow-'+kind,'status':'queued'}})
+  page.route('**/api/jobs/timeline-count',start)
+  page.route('**/api/jobs/slow-*',lambda route:held_counts.append(route))
+  page.reload();page.locator('.timeline-search input').first.fill('tester');page.get_by_role('button',name='조회',exact=True).click()
+  page.wait_for_timeout(500)
+  assert sorted(starts)==['events','groups'] and len(held_groups)==1
+  held_groups.pop().fulfill(json={'data':{'groups':[dict(group_id='new',bucket='2026-12-07',source='File',event='immediate',count=9,preview_items=[item(1)],event_cursor=None)],'pagination':{'next_cursor':None},'source':'sqlite-index'}})
+  page.locator('.timeline-card').filter(has_text='immediate').wait_for()
+  assert page.locator('.timeline-card strong').inner_text()=='9건'
+  assert page.get_by_role('button',name='조회',exact=True).is_enabled()
+  assert '계산 중' in page.locator('.timeline-summary').inner_text()
+  for route in held_counts:
+   route.fulfill(json={'data':{'status':'failed'}} if route.request.url.endswith('events') else {'data':{'status':'completed','result':{'totalGroups':1,'totalEvents':None}}})
+  page.wait_for_function("document.querySelector('.timeline-summary').textContent.includes('계산 실패')")
+  assert page.locator('.timeline-summary span').nth(1).inner_text()=='그룹 1'
+  assert page.locator('.timeline-card strong').inner_text()=='9건'
+  assert page.locator('.error-banner').count()==0
+
+
+def test_sensitive_initial_state_is_index_pending_not_cache_scan_or_zero():
+ with timeline_browser() as (page,counts,pending,item):
+  waiting=[];requests=[]
+  def sensitive(route):requests.append(route.request.url);waiting.append(route)
+  page.route('**/api/sensitive/files?*',sensitive)
+  page.goto(page.url.replace('/forensics/timeline','/forensics/sensitive-files'))
+  page.wait_for_timeout(500)
+  assert waiting
+  header=page.locator('.sensitive-table header')
+  assert '인덱스 조회 중' in header.inner_text() and '총 계산 중' in header.inner_text()
+  assert '캐시 직접 검색' not in header.inner_text() and '총 0건' not in header.inner_text()
+  waiting.pop().fulfill(json={'data':{'items':[],'categoryCounts':{},'total':None,'source':'index-unavailable','sourceStatus':{'DLP':{'status':'INITIALIZING','mode':'unavailable','reason':'index_missing'}}}})
+  page.get_by_role('button',name='원본 데이터로 복구 조회',exact=True).wait_for()
+  assert all('recovery=false' in url for url in requests)
+  page.get_by_role('button',name='원본 데이터로 복구 조회',exact=True).click();page.wait_for_timeout(200)
+  assert any('recovery=true' in url for url in requests)
+  assert '복구' in page.locator('.sensitive-table').inner_text()
+  waiting.pop().fulfill(json={'data':{'items':[],'categoryCounts':{},'total':0,'source':'cache-scan','sourceStatus':{}}})
+  page.wait_for_timeout(100)
+  assert page.get_by_role('button',name='다음',exact=True).is_disabled()

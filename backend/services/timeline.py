@@ -167,7 +167,7 @@ class TimelineService:
         if invalid:raise ValueError(f"Unsupported timeline source: {sorted(invalid)}")
         return self._indexed_search(user,keyword,sources,offset,limit,cursor)
 
-    def counts(self,user,keyword,sources,groups=(),include_totals=True):return self.store.counts(user,keyword,sources,groups,include_totals)
+    def counts(self,user,keyword,sources,groups=(),include_totals=True,count_kind="all"):return self.store.counts(user,keyword,sources,groups,include_totals,count_kind)
 
     def group_events(self,group,user,keyword,sources,cursor=None):return self.store.group_page(group,user,keyword,sources,cursor)
 

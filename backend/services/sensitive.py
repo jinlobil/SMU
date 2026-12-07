@@ -3,6 +3,9 @@ import hashlib
 import json
 import re
 import sqlite3
+import logging
+import time
+from contextlib import closing
 from collections import Counter
 from datetime import date
 from pathlib import Path
@@ -84,6 +87,23 @@ def legacy_specs(project_root: Path, variable_name: str, fallback: dict[str, lis
     return specs or fallback
 
 
+log=logging.getLogger('smu.sensitive.performance')
+
+
+class SensitiveIndexUnavailable(RuntimeError):
+    def __init__(self,reason,exc=None):
+        super().__init__('Sensitive 인덱스를 사용할 수 없습니다: '+reason)
+        self.reason=reason;self.error_type=type(exc).__name__ if exc else None
+        self.sqlite_code=getattr(exc,'sqlite_errorcode',None)
+
+
+def index_error(exc):
+    code=getattr(exc,'sqlite_errorcode',0) or 0
+    if code&255 in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED):return SensitiveIndexUnavailable('database_locked',exc)
+    if code&255 in (sqlite3.SQLITE_CORRUPT,sqlite3.SQLITE_NOTADB):return SensitiveIndexUnavailable('index_corrupt',exc)
+    return SensitiveIndexUnavailable('query_error',exc)
+
+
 class SensitiveService:
     def __init__(self, project_root: Path):
         self.project_root = project_root
@@ -102,28 +122,44 @@ class SensitiveService:
     def index_path(self) -> Path:
         return self.project_root / "cache" / "index" / "app_cache.db"
 
-    def _display_query(self,connection,kind,sources):
+    def _display_query(self,connection,kind,sources,matcher=None):
         """Read existing candidates, filter, then choose the latest visible duplicate."""
         table="sensitive_files_index" if kind=="files" else "sensitive_sites_index"
-        matcher=DisplayFilter(EventDisplayExceptionService(self.project_root).list(),'sensitive')
-        connection.create_function('display_record_excluded',2,lambda source,text:matcher.record_excluded(source,json.loads(text)),deterministic=True)
+        if matcher is None:matcher=DisplayFilter(EventDisplayExceptionService(self.project_root).list(),'sensitive')
+        targets={rule[-1] for rule in matcher.rules}
+        def excluded(source,text):
+            if ('DLP' if source=='File' else source) not in targets:return False
+            before=time.perf_counter()
+            try:return matcher.record_excluded(source,json.loads(text))
+            finally:matcher.elapsed_ms=getattr(matcher,'elapsed_ms',0.0)+(time.perf_counter()-before)*1000
+        connection.create_function('display_record_excluded',2,excluded,deterministic=True)
+        def excluded_path(path,source):
+            if ('DLP' if source=='File' else source) not in targets:return False
+            before=time.perf_counter()
+            try:return matcher.matches_path(path,source)
+            finally:matcher.elapsed_ms=getattr(matcher,'elapsed_ms',0.0)+(time.perf_counter()-before)*1000
+        connection.create_function('display_path_excluded',2,excluded_path,deterministic=True)
         has_candidates=connection.execute("SELECT 1 FROM sqlite_master WHERE name='sensitive_display_records'").fetchone()
         initialized=connection.execute("SELECT 1 FROM sqlite_master WHERE name='sensitive_display_metadata'").fetchone()
         if initialized:initialized=connection.execute("SELECT 1 FROM sensitive_display_metadata WHERE key='initialized'").fetchone()
-        guard=" AND NOT display_record_excluded(source,record_json)" if kind=='files' and matcher else ''
+        applicable=bool(matcher) and (sources is None or any(rule[-1] in {'DLP' if source=='File' else source for source in sources} for rule in matcher.rules))
+        guard=" AND NOT display_record_excluded(source,record_json)" if kind=='files' and applicable else ''
         current=" AND (source<>'Outbound Mail' OR instr('/'||lower(replace(COALESCE(source_file,''),char(92),'/')),'/cache/mailscreen/')=0)"
-        if has_candidates and initialized:
+        complete=initialized and connection.execute("SELECT value FROM sensitive_display_metadata WHERE key=?",('complete:'+table,)).fetchone()
+        if has_candidates and initialized and not (complete and complete[0]=='1' and not guard):
             source_guard='' if sources is None else ' AND source IN ('+','.join('?' for _ in sources)+')' if sources else ' AND 0'
-            query=f"WITH visible_candidates AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY dedupe_key ORDER BY event_time DESC,record_id DESC) display_rank FROM sensitive_display_records WHERE table_name=?{source_guard}{current}{guard}), display_rows AS (SELECT dedupe_key,source,json_extract(record_json,'$.category') category,event_time,lower(record_json) search_text,record_json FROM visible_candidates WHERE display_rank=1) "
+            if guard and connection.execute("SELECT 1 FROM sqlite_master WHERE name='sensitive_display_paths'").fetchone():
+                guard=" AND NOT EXISTS (SELECT 1 FROM sensitive_display_paths p WHERE p.table_name=r.table_name AND p.record_id=r.record_id AND display_path_excluded(p.path,r.source))"
+            query=f"WITH visible_candidates AS (SELECT r.*,ROW_NUMBER() OVER (PARTITION BY dedupe_key ORDER BY event_time DESC,record_id DESC) display_rank FROM sensitive_display_records r WHERE table_name=?{source_guard}{current}{guard}), display_rows AS (SELECT dedupe_key,source,json_extract(record_json,'$.category') category,event_time,lower(record_json) search_text,record_json FROM visible_candidates WHERE display_rank=1) "
             return query,'display_rows',[table,*sorted(sources or ())]
         # Read legacy indexes as they are; never migrate or write during a query.
         columns={row[1] for row in connection.execute('PRAGMA table_info('+table+')')}
         if 'source_file' not in columns:current=current.replace('source_file',"COALESCE(json_extract(record_json,'$.sourceFile'),'')")
         return f"WITH display_rows AS (SELECT * FROM {table} WHERE 1=1{current}{guard}) ",'display_rows',[]
 
-    def _query_index(self, kind: str, category: str, keyword: str, sources: set[str], offset: int, limit: int) -> dict[str, Any] | None:
+    def _query_index(self, kind: str, category: str, keyword: str, sources: set[str], offset: int, limit: int, display_filter=None) -> dict[str, Any] | None:
         if not self.index_path.exists():
-            return None
+            raise SensitiveIndexUnavailable('index_missing')
         table = "sensitive_files_index" if kind == "files" else "sensitive_sites_index" if kind == "sites" else ""
         if not table:
             raise ValueError(f"Unsupported sensitive kind: {kind}")
@@ -148,31 +184,38 @@ class SensitiveService:
             count_params.pop(category_index)
         count_where = " AND ".join(count_clauses) if count_clauses else "1 = 1"
         try:
-            with sqlite3.connect(self.index_path.resolve().as_uri()+'?mode=ro',uri=True) as connection:
-                connection.execute('PRAGMA query_only=ON')
+            with closing(sqlite3.connect(self.index_path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.25)) as connection:
+                connection.execute('PRAGMA query_only=ON');connection.execute('PRAGMA busy_timeout=250');connection.execute('BEGIN')
                 table_exists = connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
                 ).fetchone()
-                if not table_exists:
-                    return None
-                prefix,table,filter_params=self._display_query(connection,kind,sources)
-                total = int(connection.execute(prefix+f"SELECT COUNT(*) FROM {table} WHERE {where}", [*filter_params,*params]).fetchone()[0])
-                count_rows = connection.execute(
-                    prefix+f"SELECT category, COUNT(*) FROM {table} WHERE {count_where} GROUP BY category",
-                    [*filter_params,*count_params],
-                ).fetchall()
-                rows = connection.execute(
-                    prefix+f"SELECT dedupe_key, record_json FROM {table} WHERE {where} ORDER BY event_time DESC,dedupe_key LIMIT ? OFFSET ?",
-                    [*filter_params,*params, limit, offset],
-                ).fetchall()
-        except sqlite3.Error:
-            return None
+                if not table_exists:raise SensitiveIndexUnavailable('table_missing')
+                columns={row[1] for row in connection.execute('PRAGMA table_info('+table+')')}
+                if not {'dedupe_key','source','category','event_time','search_text','record_json'}<=columns:raise SensitiveIndexUnavailable('schema_mismatch')
+                prefix,table,filter_params=self._display_query(connection,kind,sources,display_filter)
+                if 'ROW_NUMBER()' in prefix:
+                    # One statement shares filtering/dedup across counts and the page.
+                    combined=connection.execute(prefix+f"SELECT 'total',NULL,CAST(COUNT(*) AS TEXT) FROM {table} WHERE {where} UNION ALL SELECT 'category',category,CAST(COUNT(*) AS TEXT) FROM {table} WHERE {count_where} GROUP BY category UNION ALL SELECT 'row',dedupe_key,record_json FROM (SELECT dedupe_key,record_json FROM {table} WHERE {where} ORDER BY event_time DESC,dedupe_key LIMIT ? OFFSET ?)",[*filter_params,*params,*count_params,*params,limit,offset]).fetchall()
+                    total=next(int(value) for tag,_key,value in combined if tag=='total')
+                    count_rows=[(key,int(value)) for tag,key,value in combined if tag=='category']
+                    rows=[(key,value) for tag,key,value in combined if tag=='row']
+                else:
+                    total = int(connection.execute(prefix+f"SELECT COUNT(*) FROM {table} WHERE {where}", [*filter_params,*params]).fetchone()[0])
+                    count_rows = connection.execute(
+                        prefix+f"SELECT category, COUNT(*) FROM {table} WHERE {count_where} GROUP BY category",
+                        [*filter_params,*count_params],
+                    ).fetchall()
+                    rows = connection.execute(
+                        prefix+f"SELECT dedupe_key, record_json FROM {table} WHERE {where} ORDER BY event_time DESC,dedupe_key LIMIT ? OFFSET ?",
+                        [*filter_params,*params, limit, offset],
+                    ).fetchall()
+        except sqlite3.Error as exc:raise index_error(exc) from None
         items = []
         for record_id, raw_json in rows:
             try:
                 record = json.loads(raw_json)
-            except (TypeError, json.JSONDecodeError):
-                continue
+            except (TypeError, json.JSONDecodeError) as exc:raise SensitiveIndexUnavailable('invalid_record',exc) from None
+            if not isinstance(record,dict):raise SensitiveIndexUnavailable('invalid_record')
             raw = record.get("row") if isinstance(record.get("row"), dict) else record
             prefix = f"{kind[:-1]}-"
             stored_id = str(record.get("id") or record_id)
@@ -209,9 +252,9 @@ class SensitiveService:
             "source": "sqlite-index",
         }
 
-    def _index_detail(self, kind: str, record_id: str) -> dict[str, Any] | None:
+    def _index_detail(self, kind: str, record_id: str, sources=None) -> dict[str, Any] | None:
         if not self.index_path.exists():
-            return None
+            raise SensitiveIndexUnavailable('index_missing')
         table = "sensitive_files_index" if kind == "files" else "sensitive_sites_index" if kind == "sites" else ""
         if not table:
             raise ValueError(f"Unsupported sensitive kind: {kind}")
@@ -221,16 +264,15 @@ class SensitiveService:
         # stored the public, prefixed ID.  Accept both during migration.
         keys = tuple(dict.fromkeys((record_id, stripped_key)))
         try:
-            with sqlite3.connect(self.index_path.resolve().as_uri()+'?mode=ro',uri=True) as connection:
-                connection.execute('PRAGMA query_only=ON')
-                prefix,table,filter_params=self._display_query(connection,kind,None)
+            with closing(sqlite3.connect(self.index_path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.25)) as connection:
+                connection.execute('PRAGMA query_only=ON');connection.execute('PRAGMA busy_timeout=250');connection.execute('BEGIN')
+                prefix,table,filter_params=self._display_query(connection,kind,sources)
                 row = connection.execute(
                     prefix+f"SELECT record_json FROM {table} WHERE dedupe_key IN ({','.join('?' for _ in keys)}) "
                     "OR json_extract(record_json, '$.id') = ? LIMIT 1",
                     (*filter_params,*keys, record_id),
                 ).fetchone()
-        except sqlite3.Error:
-            return None
+        except sqlite3.Error as exc:raise index_error(exc) from None
         if not row:
             return None
         try:
@@ -309,15 +351,18 @@ class SensitiveService:
                     return mapped
         return str(fallback or next((alias for alias in aliases if alias), "None"))
 
-    def file_records(self, sources: set[str], start: date | None = None, end: date | None = None, progress=None, retain_all=False) -> list[dict[str, Any]]:
+    def file_records(self, sources: set[str], start: date | None = None, end: date | None = None, progress=None, retain_all=False, metrics=None) -> list[dict[str, Any]]:
         candidates=[]
         matcher=DisplayFilter(EventDisplayExceptionService(self.project_root).list(),"sensitive")
         latest: dict[tuple[str, ...], dict[str, Any]] = {}
-        user_names = self._user_name_index()
+        identity_started=time.perf_counter();user_names = self._user_name_index()
+        if metrics is not None:metrics['identity_ms']+=(time.perf_counter()-identity_started)*1000
         for source, kind in (("DLP", "dlp"), ("Outbound Mail", "outbound")):
             if source not in sources:
                 continue
+            scan_started=time.perf_counter()
             records = self._transfer_records(kind) if start is None and end is None and progress is None else self._transfer_records(kind, start, end, progress)
+            if metrics is not None:metrics['dlp_scan_ms' if kind=='dlp' else 'outbound_scan_ms']+=(time.perf_counter()-scan_started)*1000
             if progress: progress(f"민감 파일 · {source} 원본 {len(records):,}건 분류 중")
             for record_index, (record_id, raw, row) in enumerate(records, 1):
                 files=raw.get('attachmentFiles')
@@ -330,16 +375,20 @@ class SensitiveService:
                     if not str(value or "").strip() or normalized_identity(value) == "none":
                         continue
                     scan_text = f"{value} {raw}" if kind == "dlp" else f"{value} {row['subject']}"
+                    classification_started=time.perf_counter() if metrics is not None else 0
                     classified = self.classify(scan_text, self.file_categories)
+                    if metrics is not None:metrics["classification_ms"]+=(time.perf_counter()-classification_started)*1000
                     if not classified and attachment is not None:classified=('미분류',[])
                     if not classified:
                         continue
                     category, hits = classified
                     name = str(value).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+                    identity_started=time.perf_counter() if metrics is not None else 0
                     raw_aliases = (raw.get("client_name"),) if kind == "dlp" else (row.get("senderEmail"), raw.get("sender_email"), raw.get("sender_user_id"), raw.get("sender"))
                     fallback_user = row["username"] if kind == "dlp" else row["senderName"]
                     user = self._display_user(user_names, fallback_user, *raw_aliases)
                     final = self.transfers.exception_service.finalize(principal=row.get("principal", ""), hostname=row.get("computer", ""), email=row.get("senderEmail", ""), user_name=user, department=row["dept"])
+                    if metrics is not None:metrics["identity_ms"]+=(time.perf_counter()-identity_started)*1000
                     item = {"id": f"file-{record_id}-{hashlib.sha1(name.encode()).hexdigest()[:8]}", "source": source, "sourceFile": row.get("_sourceFile", ""), "name": name, "category": category, "keywords": hits, "user": final["user"], "dept": final["dept"], "time": row["time"] if kind == "dlp" else row["date"], "path": value, "event": row["event"] if kind == "dlp" else row["sendResult"], "raw": raw}
                     if attachment is not None:
                         item.update(id='file-'+attachment['attachmentId'],attachmentId=attachment['attachmentId'],
@@ -347,10 +396,15 @@ class SensitiveService:
                             receiver=row['receiver'],size=attachment.get('size'),sha256=attachment.get('checksum_sha256'),
                             extension=Path(name).suffix.lstrip('.').lower(),raw={'attachment':attachment,'mail':raw})
                     candidates.append(item)
-                    if not (retain_all or getattr(self,"retain_index_candidates",False)) and matcher.record_excluded(source,item):continue
+                    exception_started=time.perf_counter() if metrics is not None else 0
+                    excluded=not (retain_all or getattr(self,"retain_index_candidates",False)) and matcher.record_excluded(source,item)
+                    if metrics is not None:metrics["exception_filter_ms"]+=(time.perf_counter()-exception_started)*1000
+                    if excluded:continue
+                    dedup_started=time.perf_counter() if metrics is not None else 0
                     key = (source,attachment["attachmentId"]) if attachment is not None else (normalized_identity(source), normalized_identity(name), normalized_identity(item["dept"]), normalized_identity(item["user"]))
                     if key not in latest or str(item["time"]) > str(latest[key]["time"]):
                         latest[key] = item
+                    if metrics is not None:metrics["dedup_ms"]+=(time.perf_counter()-dedup_started)*1000
                 if progress and record_index % 10000 == 0: progress(f"민감 파일 · {source} {record_index:,}/{len(records):,}건 처리 · 후보 {len(latest):,}건")
             if progress: progress(f"민감 파일 · {source} 분류 완료 · 후보 {len(latest):,}건")
         return candidates if retain_all or getattr(self,"retain_index_candidates",False) else list(latest.values())
@@ -380,33 +434,76 @@ class SensitiveService:
         if progress: progress(f"민감 사이트 분류 완료 · 후보 {len(latest):,}건")
         return list(latest.values())
 
-    def query(self, kind: str, category: str, keyword: str, sources: set[str], offset: int, limit: int) -> dict[str, Any]:
-        indexed = self._query_index(kind, category, keyword, sources, offset, limit)
-        if indexed is not None:
-            return indexed
-        records = self.file_records(sources) if kind == "files" else self.site_records() if kind == "sites" else None
+    def _cache_query(self, kind: str, category: str, keyword: str, sources: set[str], offset: int, limit: int, metrics=None) -> dict[str, Any]:
+        records = self.file_records(sources,metrics=metrics) if kind == "files" else self.site_records() if kind == "sites" else None
         if records is None:
             raise ValueError(f"Unsupported sensitive kind: {kind}")
-        counts = Counter(record["category"] for record in records)
-        if category and category != "전체":
-            records = [record for record in records if record["category"] == category]
         search = keyword.strip().lower()
-        if search:
-            records = [record for record in records if search in " ".join(str(value) for key, value in record.items() if key != "raw").lower()]
+        if search:records=[record for record in records if search in json.dumps(record,ensure_ascii=False).lower()]
+        counts=Counter(record['category'] for record in records)
+        if category and category!='전체':records=[record for record in records if record['category']==category]
+        sort_started=time.perf_counter()
         records.sort(key=lambda record: record["time"], reverse=True)
+        if metrics is not None:metrics["sort_ms"]+=(time.perf_counter()-sort_started)*1000
         total = len(records)
         public = [{key: value for key, value in record.items() if key != "raw"} for record in records[offset:offset + limit]]
         return {"items": public, "total": total, "offset": offset, "limit": limit, "categoryCounts": dict(counts), "source": "cache-scan"}
 
+    def readiness(self,kind):
+        if kind not in {'files','sites'}:raise ValueError('Unsupported sensitive kind')
+        if not self.index_path.exists():return {'status':'INITIALIZING','reason':'index_missing','schema_version':None}
+        try:
+            with closing(sqlite3.connect(self.index_path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.05)) as db:
+                db.execute('PRAGMA busy_timeout=50');db.execute('PRAGMA query_only=ON')
+                version=db.execute('PRAGMA user_version').fetchone()[0]
+                table='sensitive_'+kind+'_index'
+                columns={row[1] for row in db.execute('PRAGMA table_info('+table+')')}
+                if not columns:return {'status':'INITIALIZING','reason':'table_missing','schema_version':version}
+                if not {'dedupe_key','source','category','event_time','search_text','record_json'}<=columns:return {'status':'FAILED','reason':'schema_mismatch','schema_version':version}
+                return {'status':'READY','reason':None,'schema_version':version}
+        except sqlite3.Error as exc:
+            error=index_error(exc);return {'status':'INITIALIZING' if error.reason=='database_locked' else 'FAILED','reason':error.reason,'sqlite_error_code':error.sqlite_code}
+
+    def query(self,kind,category,keyword,sources,offset,limit,allow_fallback=False):
+        started=time.perf_counter()
+        if kind not in {'files','sites'}:raise ValueError('Unsupported sensitive kind')
+        sources=set(sources)
+        if allow_fallback and offset:raise ValueError('복구 조회는 첫 페이지만 제공합니다. 인덱스를 재구축해 페이지를 조회하세요.')
+        display_filter=DisplayFilter(EventDisplayExceptionService(self.project_root).list(),'sensitive')
+        scan_metrics={key:0.0 for key in ('dlp_scan_ms','outbound_scan_ms','classification_ms','identity_ms','exception_filter_ms','dedup_ms','sort_ms')}
+        status={source:{'status':'READY','mode':'index'} for source in sources};parts=[]
+        try:
+            result=self._query_index(kind,category,keyword,sources,offset,limit,display_filter=display_filter)
+        except SensitiveIndexUnavailable as error:
+            log.warning('[SensitiveFiles] index_query_failed=true reason=%s sources=%s exception_type=%s sqlite_error_code=%s fallback=%s',error.reason,','.join(sorted(sources)),error.error_type,error.sqlite_code,'explicit_recovery' if allow_fallback else 'disabled')
+            for source in sorted(sources):
+                try:
+                    if error.reason in {'index_missing','table_missing','index_corrupt','database_locked','schema_mismatch'}:raise error
+                    part=self._query_index(kind,category,keyword,{source},0,offset+limit,display_filter=display_filter)
+                    parts.append(part)
+                except SensitiveIndexUnavailable as source_error:
+                    status[source]={'status':'INITIALIZING' if source_error.reason in {'index_missing','table_missing','database_locked'} else 'FAILED','mode':'unavailable','reason':source_error.reason}
+                    log.warning('[SensitiveFiles] source=%s reason=%s mode=%s sqlite_error_code=%s',source,source_error.reason,'fallback' if allow_fallback else 'unavailable',source_error.sqlite_code)
+                    if allow_fallback:
+                        before=time.perf_counter()
+                        try:
+                            part=self._cache_query(kind,category,keyword,{source},0,limit,scan_metrics);parts.append(part)
+                            status[source]['mode']='fallback'
+                            log.info('[SensitiveFiles] source=%s mode=fallback reason=%s scan_classify_identity_exception_dedup_sort_ms=%.3f record_count=%s',source,source_error.reason,(time.perf_counter()-before)*1000,part['total'])
+                        except Exception as recovery_error:
+                            status[source].update(status='FAILED',mode='unavailable',reason='recovery_failed')
+                            log.warning('[SensitiveFiles] source=%s mode=unavailable reason=recovery_failed exception_type=%s',source,type(recovery_error).__name__)
+            items=[item for part in parts for item in part['items']];items.sort(key=lambda item:item['time'],reverse=True)
+            category_counts=Counter()
+            for part in parts:category_counts.update(part['categoryCounts'])
+            result={'items':items[offset:offset+limit],'total':sum(part['total'] for part in parts) if parts else None,'categoryCounts':dict(category_counts),'offset':offset,'limit':limit,'source':'cache-scan' if allow_fallback else 'sqlite-index' if parts else 'index-unavailable','partial':any(item['mode']=='unavailable' for item in status.values())}
+        actual_fallback=any(item['mode']=='fallback' for item in status.values())
+        if result['source']=='cache-scan' and not actual_fallback:result['source']='sqlite-index' if parts else 'index-unavailable'
+        result['sourceStatus']=status;result['recovery']=actual_fallback;result['readiness']=self.readiness(kind)
+        result['metrics']={**scan_metrics,'exception_filter_ms':getattr(display_filter,'elapsed_ms',0.0)+scan_metrics['exception_filter_ms'],'mode':'fallback' if actual_fallback else 'index' if result['source']=='sqlite-index' else 'unavailable','index_query_ms':(time.perf_counter()-started)*1000 if not actual_fallback else None,'total_ms':(time.perf_counter()-started)*1000,'record_count':result['total'],'result_count':len(result['items'])}
+        log.info('[SensitiveFiles] sources=%s metrics=%s',','.join(sorted(sources)),result['metrics'])
+        return result
+
     def detail(self, kind: str, record_id: str, sources: set[str]) -> dict[str, Any] | None:
-        if record_id.startswith(f"{kind[:-1]}-"):
-            indexed = self._index_detail(kind, record_id)
-            if indexed is not None:
-                return indexed
-        if kind == "files":
-            records = self.file_records(sources)
-        elif kind == "sites":
-            records = self.site_records()
-        else:
-            raise ValueError(f"Unsupported sensitive kind: {kind}")
-        return next((record for record in records if record["id"] == record_id), None)
+        if kind not in {'files','sites'}:raise ValueError('Unsupported sensitive kind')
+        return self._index_detail(kind,record_id,sources)
