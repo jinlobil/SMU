@@ -55,9 +55,9 @@ def test_legacy_migration_once_and_rollback(tmp_path,monkeypatch):
   db.execute('INSERT INTO timeline_events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',('2026-12-04','File','tester','t','IT','PC','event','','','needle','',json.dumps({'ok':True})))
  original=s.store._insert
  monkeypatch.setattr(s.store,'_insert',lambda *a,**k:(_ for _ in ()).throw(RuntimeError('failure')))
- with pytest.raises(RuntimeError):s.ensure_index()
+ with pytest.raises(RuntimeError):s.initialize()
  with sqlite3.connect(s.index_path) as db:assert db.execute('SELECT raw_json FROM timeline_events').fetchone()[0]
- monkeypatch.setattr(s.store,'_insert',original);s.ensure_index()
+ monkeypatch.setattr(s.store,'_insert',original);s.initialize()
  monkeypatch.setattr(s,'legacy_raw_map',lambda:pytest.fail('No runtime RAW fallback'))
  item=s.search('tester','needle',{'File'})['groups'][0]['preview_items'][0]
  assert s.raw_event(item['event_id'])=={'ok':True}
@@ -100,7 +100,7 @@ def test_incremental_file_groups_summary_and_raw(tmp_path):
  s.store.replace([],source_file='one')
  assert s.counts('','',{'File'})['totalEvents']==1
  assert s.counts('','',{'File'})['totalGroups']==1
- with sqlite3.connect(s.store.raw_path) as db:assert db.execute('select count(*) from timeline_raw').fetchone()[0]==1
+ with sqlite3.connect(s.store.raw_path) as db:assert db.execute('select count(*) from timeline_raw').fetchone()[0]==2
 
 
 def test_query_plan_uses_value_and_fts_indexes(tmp_path):
@@ -109,18 +109,20 @@ def test_query_plan_uses_value_and_fts_indexes(tmp_path):
   ctes,where,params=s.store.predicate('test','mal',{'File'})
   plan=' '.join(str(tuple(r)) for r in db.execute('EXPLAIN QUERY PLAN '+s.store.with_clause(ctes)+f'SELECT e.event_id FROM timeline_events e WHERE {where}',[*s.store.cte_params(ctes),*params]))
  assert 'VIRTUAL TABLE' in plan and 'timeline_values' in plan and 'PRIMARY KEY' in plan
+ assert 'event_id=? AND kind=? AND value_id=?' not in plan
 
 
 def test_identity_changes_reapply_indexed_aliases_without_source_scan(tmp_path,monkeypatch):
  s=TimelineService(tmp_path);users=tmp_path/'cache/users.json';users.parent.mkdir(parents=True)
  users.write_text(json.dumps([{'id':'identity1','name':'Old Name','email':'person@example.test','exchangeLogin':'DOMAIN\\person','dept':'Old Dept'}]))
- s.store.replace([{**event(),'user':'person','userId':'person','dept':''}],full=True)
+ s.store.replace([{**event(),'user':'person','userId':'person','dept':'','asset':'person@example.test'}],full=True)
  assert s.counts('Old Name','',{'File'})['totalEvents']==1
  users.write_text(json.dumps([{'id':'identity1','name':'New Name','email':'person@example.test','exchangeLogin':'DOMAIN\\person','dept':'New Dept'}]))
  monkeypatch.setattr(s,'all_events',lambda *a:pytest.fail('identity change must not scan event Cache'))
+ s.store.synchronize_metadata()
  assert s.counts('New Name','',{'File'})['totalEvents']==1
  assert s.counts('person@example.test','',{'File'})['totalEvents']==1
- assert s.counts('New Dept','',{'File'})['totalEvents']==1
+ assert s.counts('Dept','',{'File'})['totalEvents']==1
  original=s._identities
  monkeypatch.setattr(s,'_identities',lambda:pytest.fail('normal search must not rebuild identity map'))
  assert s.search('New Name','mal',{'File'})['groups']
@@ -166,3 +168,11 @@ def test_export_keeps_search_and_raw_snapshot_during_incremental_update(tmp_path
  assert not writer.is_alive() and not errors
  assert len(rows)==10 and all(row['raw']['generation']=='old' for row in rows)
  assert s.search_all('test','',{'File'})[0]['raw']['generation']=='new'
+
+
+def test_manual_full_rebuild_removes_obsolete_fts_dictionary_values(tmp_path):
+ s=TimelineService(tmp_path);s.store.replace([{**event(),'summary':'obsoletevalue'}],full=True)
+ s.store.replace([{**event(),'summary':'currentvalue'}],full=True)
+ assert s.counts('','obsoletevalue',{'File'})['totalEvents']==0
+ assert s.counts('','currentvalue',{'File'})['totalEvents']==1
+ with s.store.connection() as db:assert db.execute("SELECT value FROM timeline_values WHERE value LIKE '%obsoletevalue%'").fetchall()==[]

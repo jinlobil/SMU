@@ -104,3 +104,28 @@ def test_count_completion_while_away_is_retained_without_requery():
   page.get_by_role('button',name='Timeline',exact=True).dispatch_event('click')
   page.locator('.timeline-summary').get_by_text('2,500',exact=True).wait_for()
   assert counts['list']==1 and counts['count']==1
+
+
+@pytest.mark.parametrize('width,height',[(1440,900),(1280,720),(800,500),(390,640),(640,360),(320,240)])
+def test_exception_dialog_footer_stays_in_effective_viewport(width,height):
+ with timeline_browser() as (page,counts,pending,item):
+  page.set_viewport_size({'width':width,'height':height})
+  page.route('**/api/config/exceptions/**',lambda route:route.fulfill(json={'data':{'items':[]}}))
+  page.goto(page.url.replace('/forensics/timeline','/config/exceptions'))
+  page.get_by_role('button',name='이벤트 표시 예외',exact=True).click()
+  page.get_by_role('button',name='＋ 예외 추가',exact=True).last.click()
+  modal=page.get_by_role('dialog',name='이벤트 표시 예외',exact=True)
+  modal.wait_for()
+  assert page.locator('.modal-backdrop').evaluate('el=>el.parentElement===document.body')
+  geometry=modal.evaluate('''el=>{
+    const rect=el.getBoundingClientRect(),body=el.querySelector('.exception-form'),footer=el.querySelector('footer');
+    const before=footer.getBoundingClientRect().top;body.scrollTop=body.scrollHeight;
+    return {top:rect.top,bottom:rect.bottom,height:innerHeight,footerBefore:before,footerAfter:footer.getBoundingClientRect().top,
+      bodyOverflow:getComputedStyle(body).overflowY,buttons:[...footer.querySelectorAll('button')].map(b=>({top:b.getBoundingClientRect().top,bottom:b.getBoundingClientRect().bottom,clipped:b.scrollWidth>b.clientWidth+1}))};
+  }''')
+  assert geometry['top']>=-1 and geometry['bottom']<=geometry['height']+1
+  assert geometry['bodyOverflow']=='auto' and geometry['footerBefore']==geometry['footerAfter']
+  assert all(b['top']>=0 and b['bottom']<=height+1 and not b['clipped'] for b in geometry['buttons'])
+  assert modal.get_by_role('button',name='저장',exact=True).is_visible()
+  assert modal.get_by_role('button',name='취소',exact=True).is_visible()
+  if width==640 and height==360:page.screenshot(path='/tmp/smu-event-exception-fixed.png')

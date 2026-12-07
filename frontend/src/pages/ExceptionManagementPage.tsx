@@ -1,3 +1,4 @@
+import {createPortal} from "react-dom";
 import { EventDisplayExceptions } from "../components/EventDisplayExceptions";
 import { useEffect, useState } from "react";
 
@@ -80,9 +81,9 @@ export function ExceptionManagementPage() {
       </tbody></table></div>
       </>}
     </section>
-    {modal && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setModal(false); }}><section className="integration-modal exception-modal"><header><div><p>{editing ? "예외 규칙 수정" : "새 예외 규칙"}</p><h2>{kind === "departments" ? "부서 예외처리" : "사용자 예외처리"}</h2></div><button onClick={() => setModal(false)}>×</button></header><div className="integration-form exception-form">
+    {modal && createPortal(<div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setModal(false); }}><section className="integration-modal exception-modal"><header><div><p>{editing ? "예외 규칙 수정" : "새 예외 규칙"}</p><h2>{kind === "departments" ? "부서 예외처리" : "사용자 예외처리"}</h2></div><button onClick={() => setModal(false)}>×</button></header><div className="integration-form exception-form">
       {kind === "departments" ? <><label><span>매칭 유형</span><select value={(form as DepartmentRule).matchType} onChange={event => update("matchType",event.target.value)}>{Object.entries(typeLabels).map(([value,label]) => <option key={value} value={value}>{label}</option>)}</select></label><label><span>식별값</span><input value={(form as DepartmentRule).matchValue} onChange={event => update("matchValue",event.target.value)} placeholder="장비명, 전체 사용자 식별값 또는 이메일"/></label><label><span>최종 부서</span><input value={(form as DepartmentRule).department} onChange={event => update("department",event.target.value)} placeholder="적용할 부서명"/></label></> : <><label><span>전체 사용자 식별값</span><input value={(form as UserRule).principal} onChange={event => update("principal",event.target.value)} placeholder="PREFIX\account"/><small>계정명만 입력할 수 없습니다. Prefix를 포함한 전체 식별값을 입력하세요.</small></label><label><span>표시 사용자명</span><input value={(form as UserRule).displayName} onChange={event => update("displayName",event.target.value)} placeholder="화면에 표시할 사용자명"/></label></>}
       <label><span>설명</span><input value={form.description} onChange={event => update("description",event.target.value)} placeholder="규칙 설명 (선택)"/></label><label className="integration-check"><input type="checkbox" checked={form.enabled} onChange={event => update("enabled",event.target.checked)}/><span>규칙 사용</span></label>
-    </div>{message && <div className="integration-modal-message">{message}</div>}<footer><button onClick={() => setModal(false)}>취소</button><button className="primary-action" disabled={saving} onClick={save}>{saving ? "저장 중..." : "저장"}</button></footer></section></div>}
+    </div>{message && <div className="integration-modal-message">{message}</div>}<footer><button onClick={() => setModal(false)}>취소</button><button className="primary-action" disabled={saving} onClick={save}>{saving ? "저장 중..." : "저장"}</button></footer></section></div>,document.body)}
   </>;
 }

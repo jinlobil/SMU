@@ -80,6 +80,8 @@ class TimelineService:
         if not hasattr(self,'_store'):self._store=TimelineStore(self.project_root,self)
         return self._store
 
+    def initialize(self):self.store.initialize()
+
     def ensure_index(self):self.store.ensure()
 
     def _read_connection(self):return self.store.connection()

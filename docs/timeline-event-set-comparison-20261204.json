@@ -1,0 +1,209 @@
+[
+  {
+    "user": "시험사용자",
+    "keyword": "",
+    "sources": [
+      "Detection",
+      "Email",
+      "File",
+      "Firewall",
+      "Outbound Mail",
+      "XDR"
+    ],
+    "expected": 4543,
+    "actual": 4543,
+    "missing": 0,
+    "unexpected": 0,
+    "group_pages": 2,
+    "detail_pages": 240
+  },
+  {
+    "user": "accountA",
+    "keyword": "",
+    "sources": [
+      "Detection",
+      "Email",
+      "File",
+      "Firewall",
+      "Outbound Mail",
+      "XDR"
+    ],
+    "expected": 3600,
+    "actual": 3600,
+    "missing": 0,
+    "unexpected": 0,
+    "group_pages": 2,
+    "detail_pages": 240
+  },
+  {
+    "user": "TEST-HOST-a",
+    "keyword": "",
+    "sources": [
+      "Detection",
+      "Email",
+      "File",
+      "Firewall",
+      "Outbound Mail",
+      "XDR"
+    ],
+    "expected": 754,
+    "actual": 754,
+    "missing": 0,
+    "unexpected": 0,
+    "group_pages": 2,
+    "detail_pages": 120
+  },
+  {
+    "user": "",
+    "keyword": "192.0.2",
+    "sources": [
+      "Detection",
+      "Email",
+      "File",
+      "Firewall",
+      "Outbound Mail",
+      "XDR"
+    ],
+    "expected": 6600,
+    "actual": 6600,
+    "missing": 0,
+    "unexpected": 0,
+    "group_pages": 2,
+    "detail_pages": 360
+  },
+  {
+    "user": "analyst@example.test",
+    "keyword": "",
+    "sources": [
+      "Detection",
+      "Email",
+      "File",
+      "Firewall",
+      "Outbound Mail",
+      "XDR"
+    ],
+    "expected": 1320,
+    "actual": 1320,
+    "missing": 0,
+    "unexpected": 0,
+    "group_pages": 2,
+    "detail_pages": 120
+  },
+  {
+    "user": "",
+    "keyword": "mal",
+    "sources": [
+      "Detection",
+      "Email",
+      "File",
+      "Firewall",
+      "Outbound Mail",
+      "XDR"
+    ],
+    "expected": 6600,
+    "actual": 6600,
+    "missing": 0,
+    "unexpected": 0,
+    "group_pages": 2,
+    "detail_pages": 360
+  },
+  {
+    "user": "시험사용자",
+    "keyword": "인사",
+    "sources": [
+      "Detection",
+      "Email",
+      "File",
+      "Firewall",
+      "Outbound Mail",
+      "XDR"
+    ],
+    "expected": 1514,
+    "actual": 1514,
+    "missing": 0,
+    "unexpected": 0,
+    "group_pages": 2,
+    "detail_pages": 120
+  },
+  {
+    "user": "시험",
+    "keyword": "",
+    "sources": [
+      "Detection",
+      "Email",
+      "File",
+      "Firewall",
+      "Outbound Mail",
+      "XDR"
+    ],
+    "expected": 4337,
+    "actual": 4337,
+    "missing": 0,
+    "unexpected": 0,
+    "group_pages": 2,
+    "detail_pages": 240
+  },
+  {
+    "user": "",
+    "keyword": "인사",
+    "sources": [
+      "File"
+    ],
+    "expected": 360,
+    "actual": 360,
+    "missing": 0,
+    "unexpected": 0,
+    "group_pages": 1,
+    "detail_pages": 20
+  },
+  {
+    "user": "",
+    "keyword": "hash",
+    "sources": [
+      "Email",
+      "Outbound Mail"
+    ],
+    "expected": 2200,
+    "actual": 2200,
+    "missing": 0,
+    "unexpected": 0,
+    "group_pages": 1,
+    "detail_pages": 120
+  },
+  {
+    "user": "",
+    "keyword": "rule 192.0.2",
+    "sources": [
+      "Detection",
+      "Email",
+      "File",
+      "Firewall",
+      "Outbound Mail",
+      "XDR"
+    ],
+    "expected": 6600,
+    "actual": 6600,
+    "missing": 0,
+    "unexpected": 0,
+    "group_pages": 2,
+    "detail_pages": 360
+  },
+  {
+    "user": "",
+    "keyword": "",
+    "sources": [
+      "Detection",
+      "Email",
+      "File",
+      "Firewall",
+      "Outbound Mail",
+      "XDR"
+    ],
+    "expected": 6600,
+    "actual": 6600,
+    "missing": 0,
+    "unexpected": 0,
+    "group_pages": 2,
+    "detail_pages": 360
+  }
+]

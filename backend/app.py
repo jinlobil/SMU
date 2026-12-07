@@ -28,6 +28,7 @@ from backend.services.detections import DetectionService
 from backend.services.email_security import EmailSecurityService
 from backend.services.transfers import TransferService
 from backend.services.timeline import TimelineService
+from backend.services.timeline_lock import TimelineUnavailable
 from backend.services.event_display_exceptions import EventDisplayExceptionService
 from backend.services.timeline_export import TimelineExportService
 from backend.services.sensitive import SensitiveService
@@ -91,7 +92,7 @@ system_metrics_service = SystemMetricsService(PROJECT_ROOT)
 watchdog_manager = WatchdogManager(PROJECT_ROOT)
 scheduler_service = SchedulerService(PROJECT_ROOT, refresh_service, watchdog_manager,
     firewall_configuration_refresh=firewall_path_check_service.configuration.refresh,
-    firewall_configuration_info=firewall_path_check_service.configuration.info)
+    firewall_configuration_info=firewall_path_check_service.configuration.info,autostart=False)
 integration_service = IntegrationService(PROJECT_ROOT)
 exception_service = ExceptionService(PROJECT_ROOT)
 content_service = ContentService(PROJECT_ROOT)
@@ -108,7 +109,10 @@ async def lifespan(_app: FastAPI):
     loop = asyncio.get_running_loop()
     previous_exception_handler = install_windows_disconnect_handler(loop)
     try:
+        await asyncio.to_thread(timeline_service.initialize)
+        startup_log.info("Startup timing phase=timeline_store_ready elapsed_ms=%.1f",(time.perf_counter()-phase_started)*1000)
         watchdog_manager.start()
+        scheduler_service.start()
         startup_log.info("Startup timing phase=fastapi_startup_complete elapsed_ms=%.1f", (time.perf_counter()-phase_started)*1000)
         yield
     finally:
@@ -554,8 +558,9 @@ def test_integration(integration_id: str) -> dict:
 
 def save_display_exception(payload,item_id=""):
     service=EventDisplayExceptionService(PROJECT_ROOT)
-    item,changed=service.save(payload,item_id)
-    service.reconcile(changed)
+    with timeline_service.store.lock:
+        item,changed=service.save(payload,item_id)
+        service.reconcile(changed)
     return item
 
 
@@ -592,7 +597,8 @@ def update_exception(kind: str, item_id: str, payload: dict = Body()) -> dict:
 def delete_exception(kind: str, item_id: str) -> dict:
     try:
         if kind == "events":
-            service=EventDisplayExceptionService(PROJECT_ROOT);changed=service.delete(item_id);service.reconcile(changed)
+            with timeline_service.store.lock:
+                service=EventDisplayExceptionService(PROJECT_ROOT);changed=service.delete(item_id);service.reconcile(changed)
         else:exception_service.delete(kind, item_id)
     except KeyError:
         return error_response(str(uuid.uuid4()), "EXCEPTION_NOT_FOUND", "예외 규칙을 찾을 수 없습니다.", 404)
@@ -1049,6 +1055,11 @@ def get_transfer(kind: str, record_id: str, start: date, end: date) -> dict:
     if data is None:
         request_id = str(uuid.uuid4()); return error_response(request_id, "TRANSFER_RECORD_NOT_FOUND", "Record not found", 404)
     return {"success": True, "data": data}
+
+
+@app.exception_handler(TimelineUnavailable)
+async def timeline_not_ready(_request: Request,exc: TimelineUnavailable):
+    return error_response(str(uuid.uuid4()),"TIMELINE_NOT_READY",str(exc),503)
 
 
 @app.get("/api/timeline")

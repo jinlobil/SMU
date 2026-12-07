@@ -1,4 +1,6 @@
 import sqlite3
+from contextlib import nullcontext
+from backend.services.timeline_lock import writer_lock
 from pathlib import Path
 from typing import Callable
 
@@ -46,10 +48,15 @@ class IndexMaintenanceService:
 
             before = path.stat().st_size
             progress(f"{label} 최적화 시작 · 현재 {self._format_bytes(before)}")
-            with sqlite3.connect(path, timeout=60, isolation_level=None) as connection:
-                connection.execute("PRAGMA busy_timeout=60000")
-                connection.execute("PRAGMA optimize")
-                connection.execute("VACUUM")
+            guard=writer_lock(path.with_suffix('.writer.lock')) if name=='timeline' else nullcontext()
+            with guard:
+                timeout=5 if name=='timeline' else 60
+                connection=sqlite3.connect(path,timeout=timeout,isolation_level=None)
+                try:
+                    connection.execute(f"PRAGMA busy_timeout={timeout*1000}")
+                    connection.execute("PRAGMA optimize")
+                    connection.execute("VACUUM")
+                finally:connection.close()
             after = path.stat().st_size
             saved = max(0, before - after)
             progress(f"{label} 최적화 완료 · {self._format_bytes(before)} → {self._format_bytes(after)}")
