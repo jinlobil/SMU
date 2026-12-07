@@ -1,5 +1,7 @@
 # DLP 조회 시 표시 예외 및 Sophos Outbound 점검 (2026-12-07)
 
+후속: 아래 첨부 schema 대기 사항은 Saved Query 확인 후 `xdr_xge_att_data` 수집으로 구현했다. 현재 구현은 [후속 보고서](sophos-outbound-attachment-data-20261207.md)를 참조한다. 아래 분석은 당시 확인 결과로 보존한다.
+
 ## 이벤트 표시 예외: 기존 구현 확인
 
 `save_display_exception()`은 Timeline writer lock을 획득한 상태에서 설정 저장 후 `EventDisplayExceptionService.reconcile()` 완료를 기다렸다. 삭제 API도 같은 경로였다.

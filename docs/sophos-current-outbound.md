@@ -15,7 +15,10 @@ combine Legacy mail counts, even when Sophos cache is empty.
 Each day uses the shared OAuth/WhoAmI flow and tenant dataRegion base URL. POST
 `/xdr-query/v1/queries/runs` has `from`, `to` and `adHocQuery: {name, template}`.
 The supplied SQL selects `xdr_xge_events` with OUTBOUND direction, all requested fields,
-ORDER BY event_time DESC, and no LIMIT.
+ORDER BY event_time DESC, and no LIMIT. A second run collects attachment metadata from
+`xdr_xge_att_data` using the repository Saved Query fields (including the Sophos ID
+from the adjacent SHA256 attachment query). Both queries use the same cursor/retry/poll
+implementation; only exact IDs of verified OUTBOUND events are joined locally.
 
 KST day 2026-11-16 becomes UTC 2026-11-15T15:00:00.000Z through
 2026-11-16T14:59:59.999Z. The shared Detection/Inbound `utc_range()` is unchanged.
@@ -40,14 +43,15 @@ exception messages are not logged or passed to Progress/Error responses.
 ## Cache commit
 
 - Raw: `cache/sophos_outbound_raw/YYYY-MM-DD.json` — all returned event dictionaries.
-- Current: `cache/sophos_outbound/YYYY-MM-DD.json` — canonical message records.
+- Attachments: `cache/sophos_outbound_attachments/YYYY-MM-DD.json` — original attachment query rows.
+- Current: `cache/sophos_outbound/YYYY-MM-DD.json` — canonical messages with joined file metadata.
 
-Both complete payloads are staged as unique .tmp files before replacements. Raw is
-replaced first and normalized last. A normal local replacement failure rolls back
+All three complete payloads are staged as unique .tmp files before replacements. Event Raw
+and attachment Raw are replaced before normalized messages. A normal local replacement failure rolls back
 already-replaced files and removes staging files. A per-day process lock rejects
 concurrent refresh of the same date. API, pagination, normalization and serialization
 failures leave the prior cache pair untouched. Recollection replaces that date,
-without append accumulation. Abrupt machine/storage failure between the two separate
+without append accumulation. Abrupt machine/storage failure between the separate
 file replacements cannot be made into a cross-file transaction; message-key Raw joins
 prevent a reader from attaching a different message merely because its old row offset
 was reused.
@@ -71,7 +75,11 @@ pages, path and rawPath. The range runner and existing Fetcher chain remain comp
 - Sender: first envelope_sender; fallback header_from local/domain address.
 - Subject: first non-empty value; size: maximum positive finite message_size_kb, in KB.
 - Policy: all distinct reason/reason_list values plus policyReasons array.
-- Attachment: null. No file name, file size or attachment is inferred.
+- Attachment: names joined from `xdr_xge_att_data` rows by exact `x_sophos_email_id`.
+  `attachmentFiles` is an internal canonical field, not an assumed upstream JSON array.
+  Missing name/ID or unverified Outbound direction does not create a file. Metadata
+  preserves `file_name` (SQL `name` alias), `size`, `checksum_sha256` (SQL `checksum` alias),
+  sender/recipient/subject/timestamp and both message IDs. No message size is reused as file size.
 - Sender name and department use existing EmailSecurityService directory identity,
   EndpointService department context and ExceptionService resolution. Reapplied on
   read so changed identity rules continue to work without refetching Sophos.
@@ -105,8 +113,12 @@ Report adapts canonical rows to the unchanged PDF renderer field names/layout.
 The renderer recognizes English success/failure states; Partial Failed belongs in the
 existing failure count. No separate approval data is fabricated. Timeline, XLSX Export,
 Dashboard and Learner continue through the existing canonical/index interfaces.
-Sensitive Files has no new Outbound attachment records while attachment is unavailable;
-this is intentional, not a fallback to Legacy attachments.
+Sensitive Files creates one record per distinct joined attachment. Repeated events and
+recipient copies are deduplicated by Sophos ID, exact filename, checksum and size. Different
+messages with the same filename remain distinct. Unclassified real Outbound files use
+`미분류`; DLP classification is unchanged. List/detail/Timeline/export/indexing read
+collected cache only. The normal Outbound refresh followed by existing indexing is required
+for previously collected dates that have no attachment data; views never refetch it.
 
 ## Changed files
 
@@ -154,5 +166,5 @@ then verify run terminal status, pages.nextKey/item totals, KST day-edge coverag
 normalized Sophos ID counts against Central. The ~4779/~1465 figures supplied are
 reference observations, not asserted production counts from this development environment.
 Verify header_from/reason_list variants in real data and compare per-recipient delivery
-semantics when the same recipient has multiple attempts. Attachment detail and
-xdr_xge_att_data collection are intentionally not implemented in this scope.
+semantics when the same recipient has multiple attempts. Verify `xdr_xge_att_data` query permissions, result pagination and day-boundary coverage
+against the tenant. See `sophos-outbound-attachment-data-20261207.md` for local validation.

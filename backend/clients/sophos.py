@@ -15,6 +15,23 @@ class SophosOutboundError(RuntimeError):
     """Sanitized XDR stage/result diagnostics, never an upstream body or message."""
 
 
+OUTBOUND_EVENTS_SQL = '''SELECT
+    timestamp, event_time, client_ip, direction, subject, envelope_sender,
+    from_address AS header_from, envelope_recipient, to_address AS header_to,
+    event_type, event_details, reason, reason_list, mime_message_id, x_sophos_email_id,
+    round(message_size/(1024.00), 2) AS message_size_kb
+FROM xdr_xge_events
+WHERE direction = 'OUTBOUND'
+ORDER BY event_time DESC'''
+
+OUTBOUND_ATTACHMENTS_SQL = """SELECT
+    timestamp, client_ip, name AS file_name, size, subject,
+    envelope_sender, envelope_recipient, mime_message_id, x_sophos_email_id,
+    checksum AS checksum_sha256
+FROM xdr_xge_att_data
+ORDER BY timestamp DESC"""
+
+
 class SophosClient:
     def __init__(self, env_path: Path):
         values = load_key_value_file(env_path)
@@ -152,9 +169,15 @@ class SophosClient:
             page += 1
         return output
 
-    def fetch_outbound_emails(self, day, progress=lambda _message: None, *,
+    def fetch_outbound_emails(self, day, progress=lambda _message: None, **options):
+        return self._fetch_outbound_query(day, OUTBOUND_EVENTS_SQL, 'SMU Sophos Outbound', progress, **options)
+
+    def fetch_outbound_attachments(self, day, progress=lambda _message: None, **options):
+        return self._fetch_outbound_query(day, OUTBOUND_ATTACHMENTS_SQL, 'SMU Sophos Outbound Attachments', progress, **options)
+
+    def _fetch_outbound_query(self, day, sql, query_name, progress, *,
                               sleep=time.sleep, clock=time.monotonic, timeout=120):
-        """One ad-hoc XDR run per KST date; retry only the current HTTP operation."""
+        """One ad-hoc XDR run for this query/KST date; retry only the current HTTP operation."""
         from datetime import datetime, time as dt_time, timedelta, timezone
         from email.utils import parsedate_to_datetime
         import socket
@@ -196,18 +219,10 @@ class SophosClient:
             begin = datetime.combine(day, dt_time.min, tzinfo=kst)
             end = begin + timedelta(days=1, milliseconds=-1)
             stamp = lambda value: value.astimezone(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
-            sql = '''SELECT
-    timestamp, event_time, client_ip, direction, subject, envelope_sender,
-    from_address AS header_from, envelope_recipient, to_address AS header_to,
-    event_type, event_details, reason, reason_list, mime_message_id, x_sophos_email_id,
-    round(message_size/(1024.00), 2) AS message_size_kb
-FROM xdr_xge_events
-WHERE direction = 'OUTBOUND'
-ORDER BY event_time DESC'''
             url = f'{self.base_url}/xdr-query/v1/queries/runs'
             progress(f'{day.isoformat()} Query 생성 중')
             body = {'from': stamp(begin), 'to': stamp(end),
-                    'adHocQuery': {'name': f'SMU Sophos Outbound {day.isoformat()}', 'template': sql}}
+                    'adHocQuery': {'name': f'{query_name} {day.isoformat()}', 'template': sql}}
             payload = request(urllib.request.Request(url, data=json.dumps(body).encode('utf-8'),
                               headers={**self.headers(), 'Content-Type': 'application/json'}, method='POST'))
             run_id = payload.get('id')

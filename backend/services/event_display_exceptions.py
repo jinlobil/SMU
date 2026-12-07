@@ -27,7 +27,11 @@ def file_paths(record):
                 elif isinstance(item,(dict,list)):visit(item,depth+1)
         elif isinstance(value,list):
             for item in value:visit(item,depth+1)
-    visit(record)
+    if record.get('source')=='Outbound Mail' and record.get('attachmentId'):
+        # One Sensitive row represents one file; sibling mail attachments are RAW context.
+        raw=record.get('raw') or record.get('row') or {}
+        visit({'path':record.get('path'),'attachment':raw.get('attachment',{})})
+    else:visit(record)
     if record.get('paths'):values.extend(record['paths'])
     return list(dict.fromkeys(value for value in values if value))
 
