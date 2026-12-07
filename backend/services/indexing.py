@@ -572,6 +572,8 @@ class IndexService:
     @staticmethod
     def _sensitive_key(table: str, record: dict) -> str:
         """Use the same semantic primary key as the desktop indexes."""
+        if table=="sensitive_files_index" and record.get("source")=="Outbound Mail" and record.get("attachmentId"):
+            return "Outbound Mail|"+record["attachmentId"]
         subject = record.get("name") if table == "sensitive_files_index" else record.get("site")
         return "|".join((normalized_identity(record.get("source")), normalized_identity(subject),
                          normalized_identity(record.get("dept")), normalized_identity(record.get("user"))))

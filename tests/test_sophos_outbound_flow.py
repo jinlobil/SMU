@@ -84,6 +84,7 @@ def test_missing_ids_do_not_coalesce_unrelated_messages():
 def refresh(tmp_path, raw=None):
     client = Mock()
     client.fetch_outbound_emails.return_value = {'items': events() if raw is None else raw, 'pages': 1}
+    client.fetch_outbound_attachments.return_value = {'items':[], 'pages':1}
     factory = Mock(return_value=client)
     return RefreshService(tmp_path, client_factory=factory), client, factory
 

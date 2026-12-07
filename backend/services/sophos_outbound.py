@@ -44,7 +44,34 @@ def _values(value):
     return [json.dumps(value, ensure_ascii=False, sort_keys=True) if isinstance(value, dict) else str(value)]
 
 
-def normalize_outbound(events):
+def attachment_groups(attachments):
+    """Known Data Lake aliases only; duplicate recipient/event rows represent one file."""
+    if not isinstance(attachments,list):raise ValueError('Invalid Sophos attachment rows')
+    groups={};seen=set()
+    for row in attachments:
+        if not isinstance(row,dict):raise ValueError('Invalid Sophos attachment row')
+        identifier=str(row.get('x_sophos_email_id') or '').strip()
+        name=row.get('file_name')
+        if not identifier or not isinstance(name,str) or not name.strip():continue
+        checksum=str(row.get('checksum_sha256') or '').strip().lower() or None
+        size=row.get('size')
+        try:
+            if isinstance(size,float):size=int(size) if math.isfinite(size) and size>=0 and size.is_integer() else None
+            elif isinstance(size,bool) or not str(size).strip().isdigit():size=None
+            else:size=int(size)
+        except (ValueError,TypeError):size=None
+        key=(identifier,name,checksum,size)
+        if key in seen:continue
+        seen.add(key)
+        attachment_id=hashlib.sha256(json.dumps(key,ensure_ascii=False).encode()).hexdigest()
+        groups.setdefault(identifier,[]).append({**row,'file_name':name,'size':size,'checksum_sha256':checksum,'attachmentId':attachment_id})
+    return groups
+
+
+def normalize_outbound(events,attachments=None):
+    files=attachment_groups([] if attachments is None else attachments)
+    verified_outbound={str(row.get('x_sophos_email_id') or '').strip() for row in events
+                       if isinstance(row,dict) and str(row.get('direction','')).strip().casefold()=='outbound'}
     output = []
     for key, indexes in message_groups(events).items():
         rows = [events[index] for index in indexes]
@@ -79,11 +106,14 @@ def normalize_outbound(events):
             except (ValueError, TypeError): continue
             if math.isfinite(value) and value > 0: sizes.append(value)
         mime_ids = list(dict.fromkeys(str(row['mime_message_id']) for row in rows if row.get('mime_message_id')))
+        message_id=str(first('x_sophos_email_id') or '').strip()
+        message_files=files.get(message_id,[]) if message_id in verified_outbound else []
         output.append({'date': selected.astimezone(KST).strftime('%Y-%m-%d %H:%M:%S'),
             'direction': 'OUTBOUND', 'mailProcess': 'DELIVERY_ATTEMPT' if deliveries else ordered[-1].get('event_type'),
             'sendResult': result, 'subject': first('subject'), 'senderEmail': sender, 'senderName': None, 'dept': None,
             'receiver': ', '.join(receivers) or None, 'size': f'{max(sizes):g} KB' if sizes else None,
-            'policy': '; '.join(policies) or None, 'attachment': None,
+            'policy': '; '.join(policies) or None, 'attachment': '; '.join(file['file_name'] for file in message_files) or None,
+            'attachmentFiles':message_files,
             'x_sophos_email_id': first('x_sophos_email_id'), 'mime_message_id': mime_ids[0] if mime_ids else None,
             'mime_message_ids': mime_ids, 'policyReasons': policies,
             'recipientResults': [{'receiver': row.get('envelope_recipient'), 'event_time': row.get('event_time'),

@@ -126,11 +126,15 @@ class RefreshService:
         from backend.services.sophos_outbound import normalize_outbound
         stage = 'collection'
         try:
-            collected = self.client_factory(self.env_dir / 'Sophos_env.txt').fetch_outbound_emails(day, progress)
+            client=self.client_factory(self.env_dir / 'Sophos_env.txt')
+            collected = client.fetch_outbound_emails(day, progress)
             events = collected['items']
+            stage = 'attachment collection'
+            attachment_data=client.fetch_outbound_attachments(day, progress)
+            attachments=attachment_data['items']
             stage = 'normalization'
             from backend.services.transfers import TransferService
-            rows = TransferService(self.project_root)._enrich_outbound(normalize_outbound(events))
+            rows = TransferService(self.project_root)._enrich_outbound(normalize_outbound(events,attachments))
             progress(f'Outbound {len(rows):,}건 정규화 중')
         except SophosOutboundError:
             raise
@@ -139,14 +143,15 @@ class RefreshService:
             raise RuntimeError(f'Sophos Outbound {stage} failed ({type(exc).__name__})') from None
         path = self.cache_dir / 'sophos_outbound' / f'{day.isoformat()}.json'
         raw_path = self.cache_dir / 'sophos_outbound_raw' / f'{day.isoformat()}.json'
-        # Stage both complete files before either becomes visible. Keep old bytes
+        attachment_path=self.cache_dir/'sophos_outbound_attachments'/f'{day.isoformat()}.json'
+        # Stage all complete files before any becomes visible. Keep old bytes
         # for rollback if a local replace fails; normalized cache is committed last.
         import uuid
         staged = []
         previous = {}
         replaced = []
         try:
-            for target, payload in ((raw_path, events), (path, rows)):
+            for target, payload in ((raw_path, events), (attachment_path, attachments), (path, rows)):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 previous[target] = target.read_bytes() if target.exists() else None
                 temporary = target.with_name(target.name + '.' + uuid.uuid4().hex + '.tmp')
@@ -166,7 +171,8 @@ class RefreshService:
             for _target, temporary in staged: temporary.unlink(missing_ok=True)
         progress(f'Outbound {len(rows):,}건 저장 완료')
         return {'date': day.isoformat(), 'rows': len(rows), 'count': len(rows), 'rawRows': len(events),
-                'normalizedRows': len(rows), 'pages': collected['pages'], 'path': str(path), 'rawPath': str(raw_path)}
+                'normalizedRows': len(rows), 'pages': collected['pages'], 'path': str(path), 'rawPath': str(raw_path), 'attachmentPath':str(attachment_path),
+                'attachmentRows':len(attachments), 'attachmentPages':attachment_data['pages']}
 
     def refresh_outbound_range(self, start: date, end: date, progress: Callable[[str], None]) -> dict:
         results = []; failures = []

@@ -197,6 +197,8 @@ class SensitiveService:
                 )
             else:
                 item.update(site=str(record.get("site", "None")), url=str(record.get("url") or record.get("destination") or "None"))
+            if kind=='files' and item['source']=='Outbound Mail':
+                item.update({key:record[key] for key in ('attachmentId','messageId','subject','senderEmail','receiver','size','sha256','extension') if key in record})
             items.append(item)
         return {
             "items": [{key: value for key, value in item.items() if key != "raw"} for item in items],
@@ -310,7 +312,7 @@ class SensitiveService:
     def file_records(self, sources: set[str], start: date | None = None, end: date | None = None, progress=None, retain_all=False) -> list[dict[str, Any]]:
         candidates=[]
         matcher=DisplayFilter(EventDisplayExceptionService(self.project_root).list(),"sensitive")
-        latest: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        latest: dict[tuple[str, ...], dict[str, Any]] = {}
         user_names = self._user_name_index()
         for source, kind in (("DLP", "dlp"), ("Outbound Mail", "outbound")):
             if source not in sources:
@@ -318,14 +320,18 @@ class SensitiveService:
             records = self._transfer_records(kind) if start is None and end is None and progress is None else self._transfer_records(kind, start, end, progress)
             if progress: progress(f"민감 파일 · {source} 원본 {len(records):,}건 분류 중")
             for record_index, (record_id, raw, row) in enumerate(records, 1):
-                values = [row["source"]] if kind == "dlp" else extract_attachment_names(row["attachment"])
-                for value in values:
-                    # A DLP row without a filename and a MailScreen row without
-                    # an attachment are events, but they are not sensitive files.
+                files=raw.get('attachmentFiles')
+                if kind=='dlp':values=[(row['source'],None)]
+                elif isinstance(files,list):values=[(file['file_name'],file) for file in files if isinstance(file,dict) and file.get('file_name')]
+                elif raw.get('_messageKey'):values=[]  # Old Sophos cache had no attachment table data.
+                else:values=[(name,None) for name in extract_attachment_names(row['attachment'])]
+                for value,attachment in values:
+                    # Missing real filenames never become synthetic Sensitive records.
                     if not str(value or "").strip() or normalized_identity(value) == "none":
                         continue
                     scan_text = f"{value} {raw}" if kind == "dlp" else f"{value} {row['subject']}"
                     classified = self.classify(scan_text, self.file_categories)
+                    if not classified and attachment is not None:classified=('미분류',[])
                     if not classified:
                         continue
                     category, hits = classified
@@ -335,9 +341,14 @@ class SensitiveService:
                     user = self._display_user(user_names, fallback_user, *raw_aliases)
                     final = self.transfers.exception_service.finalize(principal=row.get("principal", ""), hostname=row.get("computer", ""), email=row.get("senderEmail", ""), user_name=user, department=row["dept"])
                     item = {"id": f"file-{record_id}-{hashlib.sha1(name.encode()).hexdigest()[:8]}", "source": source, "sourceFile": row.get("_sourceFile", ""), "name": name, "category": category, "keywords": hits, "user": final["user"], "dept": final["dept"], "time": row["time"] if kind == "dlp" else row["date"], "path": value, "event": row["event"] if kind == "dlp" else row["sendResult"], "raw": raw}
+                    if attachment is not None:
+                        item.update(id='file-'+attachment['attachmentId'],attachmentId=attachment['attachmentId'],
+                            messageId=attachment['x_sophos_email_id'],subject=row['subject'],senderEmail=row['senderEmail'],
+                            receiver=row['receiver'],size=attachment.get('size'),sha256=attachment.get('checksum_sha256'),
+                            extension=Path(name).suffix.lstrip('.').lower(),raw={'attachment':attachment,'mail':raw})
                     candidates.append(item)
                     if not (retain_all or getattr(self,"retain_index_candidates",False)) and matcher.record_excluded(source,item):continue
-                    key = (normalized_identity(source), normalized_identity(name), normalized_identity(item["dept"]), normalized_identity(item["user"]))
+                    key = (source,attachment["attachmentId"]) if attachment is not None else (normalized_identity(source), normalized_identity(name), normalized_identity(item["dept"]), normalized_identity(item["user"]))
                     if key not in latest or str(item["time"]) > str(latest[key]["time"]):
                         latest[key] = item
                 if progress and record_index % 10000 == 0: progress(f"민감 파일 · {source} {record_index:,}/{len(records):,}건 처리 · 후보 {len(latest):,}건")
