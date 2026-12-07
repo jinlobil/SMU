@@ -21,7 +21,7 @@ def events(n=220):
 
 
 def test_identity_groups_have_immediate_precomputed_counts_and_fixed_query_count(tmp_path):
- s=TimelineService(tmp_path);s.store.replace(events(),full=True)
+ s=TimelineService(tmp_path);s.store.trace_sql=True;s.store.replace(events(),full=True)
  ten=s.search('Alice','',{'File'},limit=10);hundred=s.search('Alice','',{'File'},limit=100)
  assert ten['metrics']['query_count']==hundred['metrics']['query_count']<=6
  assert len(hundred['groups'])==100
@@ -180,5 +180,20 @@ def test_sensitive_rule_candidate_filter_is_one_path_index_batch(tmp_path,monkey
  monkeypatch.setattr(sqlite3,'connect',connect)
  result=SensitiveService(tmp_path).query('files','','',{'DLP'},0,50)
  assert result['total']==1 and result['items'][0]['id']=='file-two'
- batches=[sql for sql in statements if 'WITH visible_candidates' in sql and not sql.lstrip().startswith('--')]
+ batches=[sql for sql in statements if 'WITH affected' in sql and not sql.lstrip().startswith('--')]
  assert len(batches)==1 and 'display_path_excluded(p.path,r.source)' in batches[0]
+
+
+@pytest.mark.parametrize('kind',['files','sites'])
+def test_normal_sensitive_read_without_completion_marker_uses_primary_index(tmp_path,kind,monkeypatch):
+ record=file_record()
+ site={**record,'id':'site-one','site':'example.test','url':'https://example.test'}
+ IndexService(tmp_path)._build_sensitive([record],[site])
+ service=SensitiveService(tmp_path)
+ with sqlite3.connect(service.index_path) as db:
+  db.execute("DELETE FROM sensitive_display_metadata WHERE key LIKE 'complete:%'")
+  prefix,_,_=service._display_query(db,kind,{'DLP'})
+ assert 'ROW_NUMBER' not in prefix and 'sensitive_display_records' not in prefix
+ monkeypatch.setattr(service,'readiness',lambda *a:pytest.fail('redundant database probe'))
+ monkeypatch.setattr(service,'_cache_query',lambda *a,**k:pytest.fail('cache scan'))
+ assert service.query(kind,'','',{'DLP'},0,50)['total']==1

@@ -43,6 +43,8 @@ def test_preview_progressive_detail_raw_virtualization_and_navigation():
   assert page.locator('.timeline-group').count()<25 and counts['raw']==0
   page.locator('.timeline-card').first.click();page.locator('.timeline-inline-detail button').first.wait_for()
   assert page.locator('.timeline-inline-detail button').count()==6 # five previews plus More
+  assert counts['count']==0
+  page.get_by_role('button',name='전체 건수 확인',exact=True).click()
   page.wait_for_function("document.querySelector('.timeline-summary')?.textContent.includes('계산 실패')")
   assert page.locator('.timeline-card').count()>0 # count failure preserves results
   pending.pop().fulfill(json={'success':True,'data':{'items':[item(n) for n in range(5,25)],'next_cursor':None}})
@@ -51,7 +53,7 @@ def test_preview_progressive_detail_raw_virtualization_and_navigation():
   page.locator('.timeline-raw header button').click();page.evaluate('window.scrollTo(0,900)');page.wait_for_timeout(100)
   page.locator('.sidebar').dispatch_event('mouseenter');page.get_by_role('button',name='Sensitive Files',exact=True).dispatch_event('click');page.get_by_role('button',name='Timeline',exact=True).dispatch_event('click')
   assert page.locator('.timeline-search input').first.input_value()=='tester'
-  assert counts['list']==1 and counts['count']==2
+  assert counts['list']==1 and counts['count']==1
   assert page.evaluate('window.scrollY')>0
 
 
@@ -95,6 +97,8 @@ def test_count_completion_while_away_is_retained_without_requery():
  with timeline_browser() as (page,counts,pending,item):
   waiting=[]
   page.route('**/api/jobs/count-*',lambda route:waiting.append(route))
+  page.get_by_role('button',name='전체 건수 확인',exact=True).click()
+  page.wait_for_timeout(1100)
   page.locator('.sidebar').dispatch_event('mouseenter')
   page.get_by_role('button',name='Sensitive Files',exact=True).dispatch_event('click')
   page.wait_for_timeout(500)
@@ -103,7 +107,7 @@ def test_count_completion_while_away_is_retained_without_requery():
   page.wait_for_timeout(100)
   page.get_by_role('button',name='Timeline',exact=True).dispatch_event('click')
   page.locator('.timeline-summary').get_by_text('2,500',exact=True).wait_for()
-  assert counts['list']==1 and counts['count']==2
+  assert counts['list']==1 and counts['count']==1
 
 
 @pytest.mark.parametrize('width,height',[(1440,900),(1280,720),(800,500),(390,640),(640,360),(320,240)])
@@ -162,16 +166,19 @@ def test_group_paint_and_precomputed_count_do_not_wait_for_either_total():
   page.route('**/api/jobs/slow-*',lambda route:held_counts.append(route))
   page.reload();page.locator('.timeline-search input').first.fill('tester');page.get_by_role('button',name='조회',exact=True).click()
   page.wait_for_timeout(500)
-  assert sorted(starts)==['events','groups'] and len(held_groups)==1
+  assert starts==[] and len(held_groups)==1
   held_groups.pop().fulfill(json={'data':{'groups':[dict(group_id='new',bucket='2026-12-07',source='File',event='immediate',count=9,preview_items=[item(1)],event_cursor=None)],'pagination':{'next_cursor':None},'source':'sqlite-index'}})
   page.locator('.timeline-card').filter(has_text='immediate').wait_for()
   assert page.locator('.timeline-card strong').inner_text()=='9건'
   assert page.get_by_role('button',name='조회',exact=True).is_enabled()
-  assert '계산 중' in page.locator('.timeline-summary').inner_text()
+  assert '미계산' in page.locator('.timeline-summary').inner_text()
+  page.get_by_role('button',name='전체 건수 확인',exact=True).click()
+  page.wait_for_timeout(1100)
+  assert starts==['all']
   for route in held_counts:
-   route.fulfill(json={'data':{'status':'failed'}} if route.request.url.endswith('events') else {'data':{'status':'completed','result':{'totalGroups':1,'totalEvents':None}}})
+   route.fulfill(json={'data':{'status':'failed'}})
   page.wait_for_function("document.querySelector('.timeline-summary').textContent.includes('계산 실패')")
-  assert page.locator('.timeline-summary span').nth(1).inner_text()=='그룹 1'
+  assert page.locator('.timeline-summary span').nth(1).inner_text()=='그룹 계산 실패'
   assert page.locator('.timeline-card strong').inner_text()=='9건'
   assert page.locator('.error-banner').count()==0
 

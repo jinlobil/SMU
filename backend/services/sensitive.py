@@ -145,13 +145,23 @@ class SensitiveService:
         applicable=bool(matcher) and (sources is None or any(rule[-1] in {'DLP' if source=='File' else source for source in sources} for rule in matcher.rules))
         guard=" AND NOT display_record_excluded(source,record_json)" if kind=='files' and applicable else ''
         current=" AND (source<>'Outbound Mail' OR instr('/'||lower(replace(COALESCE(source_file,''),char(92),'/')),'/cache/mailscreen/')=0)"
-        complete=initialized and connection.execute("SELECT value FROM sensitive_display_metadata WHERE key=?",('complete:'+table,)).fetchone()
-        if has_candidates and initialized and not (complete and complete[0]=='1' and not guard):
+        # A legacy index may have had its entire representative table removed by
+        # the old persisted display filter. Recover only that empty catalog from
+        # preserved indexed records; normal reads never window all candidates.
+        if has_candidates and initialized and not connection.execute('SELECT 1 FROM '+table+' LIMIT 1').fetchone():
             source_guard='' if sources is None else ' AND source IN ('+','.join('?' for _ in sources)+')' if sources else ' AND 0'
-            if guard and connection.execute("SELECT 1 FROM sqlite_master WHERE name='sensitive_display_paths'").fetchone():
-                guard=" AND NOT EXISTS (SELECT 1 FROM sensitive_display_paths p WHERE p.table_name=r.table_name AND p.record_id=r.record_id AND display_path_excluded(p.path,r.source))"
-            query=f"WITH visible_candidates AS (SELECT r.*,ROW_NUMBER() OVER (PARTITION BY dedupe_key ORDER BY event_time DESC,record_id DESC) display_rank FROM sensitive_display_records r WHERE table_name=?{source_guard}{current}{guard}), display_rows AS (SELECT dedupe_key,source,json_extract(record_json,'$.category') category,event_time,lower(record_json) search_text,record_json FROM visible_candidates WHERE display_rank=1) "
-            return query,'display_rows',[table,*sorted(sources or ())]
+            return f"WITH visible_candidates AS (SELECT r.*,ROW_NUMBER() OVER (PARTITION BY dedupe_key ORDER BY event_time DESC,record_id DESC) display_rank FROM sensitive_display_records r WHERE table_name=?{source_guard}{current}{guard}), display_rows AS (SELECT dedupe_key,source,json_extract(record_json,'$.category') category,event_time,lower(record_json) search_text,record_json FROM visible_candidates WHERE display_rank=1) ",'display_rows',[table,*sorted(sources or ())]
+        # The materialized index is the normal read path, including older indexes
+        # without a completion marker. Only keys hidden by active display rules
+        # need their preserved alternatives considered at query time.
+        if has_candidates and initialized and guard:
+            source_guard='' if sources is None else ' AND source IN ('+','.join('?' for _ in sources)+')' if sources else ' AND 0'
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE name='sensitive_display_paths'").fetchone():
+                hidden="EXISTS (SELECT 1 FROM sensitive_display_paths p WHERE p.table_name=r.table_name AND p.record_id=r.record_id AND display_path_excluded(p.path,r.source))"
+            else:
+                hidden="display_record_excluded(r.source,r.record_json)"
+            query=f"WITH affected AS (SELECT DISTINCT r.dedupe_key FROM sensitive_display_records r WHERE table_name=?{source_guard}{current} AND {hidden}), visible_candidates AS (SELECT r.*,ROW_NUMBER() OVER (PARTITION BY dedupe_key ORDER BY event_time DESC,record_id DESC) display_rank FROM sensitive_display_records r WHERE table_name=?{source_guard}{current} AND dedupe_key IN (SELECT dedupe_key FROM affected) AND NOT {hidden}), display_rows AS (SELECT dedupe_key,source,category,event_time,search_text,record_json FROM {table} WHERE dedupe_key NOT IN (SELECT dedupe_key FROM affected){current} UNION ALL SELECT dedupe_key,source,json_extract(record_json,'$.category'),event_time,lower(record_json),record_json FROM visible_candidates WHERE display_rank=1) "
+            return query,'display_rows',[table,*sorted(sources or ()),table,*sorted(sources or ())]
         # Read legacy indexes as they are; never migrate or write during a query.
         columns={row[1] for row in connection.execute('PRAGMA table_info('+table+')')}
         if 'source_file' not in columns:current=current.replace('source_file',"COALESCE(json_extract(record_json,'$.sourceFile'),'')")
@@ -499,7 +509,7 @@ class SensitiveService:
             result={'items':items[offset:offset+limit],'total':sum(part['total'] for part in parts) if parts else None,'categoryCounts':dict(category_counts),'offset':offset,'limit':limit,'source':'cache-scan' if allow_fallback else 'sqlite-index' if parts else 'index-unavailable','partial':any(item['mode']=='unavailable' for item in status.values())}
         actual_fallback=any(item['mode']=='fallback' for item in status.values())
         if result['source']=='cache-scan' and not actual_fallback:result['source']='sqlite-index' if parts else 'index-unavailable'
-        result['sourceStatus']=status;result['recovery']=actual_fallback;result['readiness']=self.readiness(kind)
+        result['sourceStatus']=status;result['recovery']=actual_fallback;result['readiness']={'status':'READY' if all(value['status']=='READY' for value in status.values()) else 'FAILED','reason':next((value.get('reason') for value in status.values() if value['status']!='READY'),None)}
         result['metrics']={**scan_metrics,'exception_filter_ms':getattr(display_filter,'elapsed_ms',0.0)+scan_metrics['exception_filter_ms'],'mode':'fallback' if actual_fallback else 'index' if result['source']=='sqlite-index' else 'unavailable','index_query_ms':(time.perf_counter()-started)*1000 if not actual_fallback else None,'total_ms':(time.perf_counter()-started)*1000,'record_count':result['total'],'result_count':len(result['items'])}
         log.info('[SensitiveFiles] sources=%s metrics=%s',','.join(sorted(sources)),result['metrics'])
         return result
