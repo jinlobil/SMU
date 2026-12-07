@@ -28,11 +28,12 @@ from backend.services.detections import DetectionService
 from backend.services.email_security import EmailSecurityService
 from backend.services.transfers import TransferService
 from backend.services.timeline import TimelineService
+from backend.services.timeline_http import TimelineResponseTiming
 from backend.services.timeline_lock import TimelineUnavailable
 from backend.services.timeline_initialization import TimelineInitialization
 from backend.services.event_display_exceptions import EventDisplayExceptionService
 from backend.services.timeline_export import TimelineExportService
-from backend.services.sensitive import SensitiveService
+from backend.services.sensitive import SensitiveService, SensitiveIndexUnavailable
 from backend.services.dashboard import DashboardService
 from backend.services.firewall import FirewallService
 from backend.services.firewall_path_check import FirewallPathCheckService
@@ -132,6 +133,7 @@ app = FastAPI(
     description="Local API used by the SMU JavaScript frontend.",
     lifespan=lifespan,
 )
+app.add_middleware(TimelineResponseTiming)
 startup_log.info("Startup timing phase=fastapi_app_created elapsed_ms=%.1f", (time.perf_counter()-phase_started)*1000)
 
 
@@ -1106,9 +1108,11 @@ def timeline_raw(event_id: str):
 
 @app.post("/api/jobs/timeline-count",status_code=202)
 def timeline_count(payload: dict=Body()):
+    count_kind=payload.get("count_kind","all")
+    if count_kind not in {"all","events","groups"}:return error_response(str(uuid.uuid4()),"INVALID_COUNT_KIND","Count 종류가 올바르지 않습니다.",400)
     def task(progress):
         progress("Timeline Count 계산 중")
-        return timeline_service.counts(str(payload.get("user","")),str(payload.get("keyword","")),set(payload.get("sources",[])),payload.get("groups",[]),bool(payload.get("include_totals",True)))
+        return timeline_service.counts(str(payload.get("user","")),str(payload.get("keyword","")),set(payload.get("sources",[])),payload.get("groups",[]),bool(payload.get("include_totals",True)),count_kind)
     return {"success":True,"data":job_manager.create("timeline-count",task)}
 
 
@@ -1127,12 +1131,23 @@ def start_timeline_export(payload: dict = Body()) -> dict:
 
 
 @app.get("/api/sensitive/{kind}")
-def list_sensitive(kind: str, category: str = "전체", keyword: str = "", sources: str = "DLP,Outbound Mail", offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=1000)) -> dict:
+def list_sensitive(kind: str, category: str = "전체", keyword: str = "", sources: str = "DLP,Outbound Mail", offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=1000), recovery: bool=False) -> dict:
     try:
-        data = sensitive_service.query(kind, category, keyword, {source.strip() for source in sources.split(",") if source.strip()}, offset, limit)
+        data = sensitive_service.query(kind, category, keyword, {source.strip() for source in sources.split(",") if source.strip()}, offset, limit, allow_fallback=recovery)
     except ValueError as exc:
         request_id = str(uuid.uuid4()); return error_response(request_id, "INVALID_SENSITIVE_QUERY", str(exc), 400)
     return {"success": True, "data": data}
+
+
+@app.get("/api/sensitive/{kind}/status")
+def sensitive_status(kind: str):
+    try:return {"success":True,"data":sensitive_service.readiness(kind)}
+    except ValueError as exc:return error_response(str(uuid.uuid4()),"INVALID_SENSITIVE_QUERY",str(exc),400)
+
+
+@app.exception_handler(SensitiveIndexUnavailable)
+async def sensitive_not_ready(_request: Request,exc: SensitiveIndexUnavailable):
+    return error_response(str(uuid.uuid4()),"SENSITIVE_INDEX_NOT_READY",str(exc),503)
 
 
 @app.get("/api/sensitive/{kind}/{record_id}")

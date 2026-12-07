@@ -1,0 +1,321 @@
+{
+  "date": "2026-12-07",
+  "baseline_revision": "a646ba0",
+  "dataset": "synthetic; no operational Timeline/Sensitive database supplied",
+  "provenance": {
+    "before_and_500k_1m": "Recovered from recorded tool outputs in this conversation; original /tmp artifacts were lost on environment restart.",
+    "after_100k_and_sensitive": "Remeasured after restart with current code; source JSON preserved in this artifact.",
+    "measurement_notes": "Separate single local runs, OS cache and concurrent host load not controlled; not production performance guarantees."
+  },
+  "timeline": [
+    {
+      "size": 100000,
+      "before_first_response_ms": 371.894,
+      "before_count_ms": 491.242,
+      "after_first_response_ms": 17.553,
+      "after_count_ms": 10.779
+    },
+    {
+      "size": 500000,
+      "before_first_response_ms": 2579.267,
+      "before_count_ms": 3139.004,
+      "after_first_response_ms": 23.2,
+      "after_count_ms": 11.698
+    },
+    {
+      "size": 1083145,
+      "before_first_response_ms": 5712.037,
+      "before_count_ms": 8934.064,
+      "after_first_response_ms": 34.938,
+      "after_count_ms": 10.8
+    }
+  ],
+  "browser_1083145": {
+    "before": {
+      "first_group_paint_ms": 5303.5,
+      "event_count_ready_ms": 13268.7,
+      "group_count_ready_ms": 13268.7
+    },
+    "after": {
+      "first_group_paint_ms": 127.1,
+      "event_count_ready_ms": 381,
+      "group_count_ready_ms": 383
+    }
+  },
+  "timeline_query_counts": {
+    "before_page_data_sql": 5,
+    "after_page_data_sql": 5,
+    "after_page_sql_with_connection_setup": 12,
+    "after_event_count_job_sql": 9,
+    "after_group_count_job_sql": 9,
+    "scope": "Page and Count jobs are separate requests; counts include PRAGMA/BEGIN when explicitly labeled."
+  },
+  "large_event_set_comparison": {
+    "dataset_size": 1083145,
+    "expected": 10832,
+    "actual": 10832,
+    "missing": 0,
+    "unexpected": 0
+  },
+  "baseline_sensitive": [
+    {
+      "sources": [
+        "DLP"
+      ],
+      "index_ms": 927.079,
+      "fallback_ms": 5555.585,
+      "records": 80000
+    },
+    {
+      "sources": [
+        "Outbound Mail"
+      ],
+      "index_ms": 411.261,
+      "fallback_ms": 1933.688,
+      "records": 20000
+    },
+    {
+      "sources": [
+        "DLP",
+        "Outbound Mail"
+      ],
+      "index_ms": 858.828,
+      "fallback_ms": null,
+      "records": 100000
+    }
+  ],
+  "current_sensitive": {
+    "build_seconds": 14.686894783000753,
+    "queries": [
+      {
+        "mode": "index",
+        "sources": [
+          "DLP"
+        ],
+        "total": 80000,
+        "returned": 50,
+        "elapsed_ms": 117.543,
+        "source": "sqlite-index",
+        "metrics": {
+          "dlp_scan_ms": 0.0,
+          "outbound_scan_ms": 0.0,
+          "classification_ms": 0.0,
+          "identity_ms": 0.0,
+          "exception_filter_ms": 0.0,
+          "dedup_ms": 0.0,
+          "sort_ms": 0.0,
+          "mode": "index",
+          "index_query_ms": 117.50348799978383,
+          "total_ms": 117.50448899965704,
+          "record_count": 80000,
+          "result_count": 50
+        }
+      },
+      {
+        "mode": "index",
+        "sources": [
+          "Outbound Mail"
+        ],
+        "total": 20000,
+        "returned": 50,
+        "elapsed_ms": 129.89,
+        "source": "sqlite-index",
+        "metrics": {
+          "dlp_scan_ms": 0.0,
+          "outbound_scan_ms": 0.0,
+          "classification_ms": 0.0,
+          "identity_ms": 0.0,
+          "exception_filter_ms": 0.0,
+          "dedup_ms": 0.0,
+          "sort_ms": 0.0,
+          "mode": "index",
+          "index_query_ms": 129.86421500045253,
+          "total_ms": 129.86513699979696,
+          "record_count": 20000,
+          "result_count": 50
+        }
+      },
+      {
+        "mode": "index",
+        "sources": [
+          "DLP",
+          "Outbound Mail"
+        ],
+        "total": 100000,
+        "returned": 50,
+        "elapsed_ms": 244.309,
+        "source": "sqlite-index",
+        "metrics": {
+          "dlp_scan_ms": 0.0,
+          "outbound_scan_ms": 0.0,
+          "classification_ms": 0.0,
+          "identity_ms": 0.0,
+          "exception_filter_ms": 0.0,
+          "dedup_ms": 0.0,
+          "sort_ms": 0.0,
+          "mode": "index",
+          "index_query_ms": 244.23896400003287,
+          "total_ms": 244.23955499969452,
+          "record_count": 100000,
+          "result_count": 50
+        }
+      },
+      {
+        "mode": "fallback",
+        "sources": [
+          "DLP"
+        ],
+        "total": 80000,
+        "returned": 50,
+        "elapsed_ms": 4594.752,
+        "source": "cache-scan",
+        "metrics": {
+          "dlp_scan_ms": 1826.010894999854,
+          "outbound_scan_ms": 0.0,
+          "classification_ms": 1397.5282790834171,
+          "identity_ms": 822.5367009936235,
+          "exception_filter_ms": 19.805978071417485,
+          "dedup_ms": 84.670790913151,
+          "sort_ms": 16.22405600028287,
+          "mode": "fallback",
+          "index_query_ms": null,
+          "total_ms": 4594.741074000012,
+          "record_count": 80000,
+          "result_count": 50
+        }
+      },
+      {
+        "mode": "fallback",
+        "sources": [
+          "Outbound Mail"
+        ],
+        "total": 20000,
+        "returned": 50,
+        "elapsed_ms": 1541.448,
+        "source": "cache-scan",
+        "metrics": {
+          "dlp_scan_ms": 0.0,
+          "outbound_scan_ms": 712.0760520001568,
+          "classification_ms": 375.46945296617196,
+          "identity_ms": 244.40855403099704,
+          "exception_filter_ms": 4.694877974543488,
+          "dedup_ms": 5.871474945706723,
+          "sort_ms": 3.3658110005490016,
+          "mode": "fallback",
+          "index_query_ms": null,
+          "total_ms": 1539.5883959999992,
+          "record_count": 20000,
+          "result_count": 50
+        }
+      },
+      {
+        "mode": "fallback",
+        "sources": [
+          "DLP",
+          "Outbound Mail"
+        ],
+        "total": 100000,
+        "returned": 50,
+        "elapsed_ms": 6142.743,
+        "source": "cache-scan",
+        "metrics": {
+          "dlp_scan_ms": 1911.1646950004797,
+          "outbound_scan_ms": 817.2539790002702,
+          "classification_ms": 1641.125079729136,
+          "identity_ms": 1028.4393111187455,
+          "exception_filter_ms": 23.592909805302043,
+          "dedup_ms": 86.57474682786415,
+          "sort_ms": 18.541491000178212,
+          "mode": "fallback",
+          "index_query_ms": null,
+          "total_ms": 6142.549848999806,
+          "record_count": 100000,
+          "result_count": 50
+        }
+      }
+    ]
+  },
+  "current_timeline_100k": {
+    "size": 100000,
+    "phase": "after",
+    "build_or_upgrade_seconds": 20.846,
+    "first_response_ms": 17.553,
+    "count_ms": 10.779,
+    "events": 1000,
+    "groups": 120,
+    "metrics": {
+      "strategy": "identity",
+      "resolved_ids": 5,
+      "identity_ms": 0.3334049997647526,
+      "search_prepare_ms": 0.43442399964988,
+      "search_index_ms": 4.299784999602707,
+      "group_fetch_ms": 4.299784999602707,
+      "group_query_ms": 4.299784999602707,
+      "preview_fetch_ms": 9.045132000210288,
+      "preview_query_ms": 9.045132000210288,
+      "group_serialize_ms": 1.5823670000827406,
+      "count_ms": 0,
+      "raw_fetch_ms": 0,
+      "serialize_ms": 1.08435800029838,
+      "returned_groups": 100,
+      "total_groups": 100,
+      "returned_preview_events": 500,
+      "query_count": 5,
+      "cursor_fetch_count": 0,
+      "payload_bytes": 223598,
+      "first_response_ms": 17.397115999301604,
+      "total_ms": 17.397115999301604,
+      "data_query_count": 5,
+      "sql_query_count": 12
+    },
+    "count_metrics": {
+      "event_count_ms": 3.6682079999081907,
+      "group_count_ms": 3.157432000080007,
+      "count_ms": 10.62169999931939
+    }
+  },
+  "tests": {
+    "prior_full": {
+      "passed": 1453,
+      "skipped": 3,
+      "failed": 1,
+      "seconds": 216.55,
+      "failure": "tests/test_settings_service.py::test_scheduler_runs_every_target_then_index: ScheduledIndex.mode missing (pre-existing)"
+    },
+    "resume_targeted": {
+      "passed": 106,
+      "seconds": 5.43
+    },
+    "prior_browser": {
+      "passed": 13,
+      "seconds": 39.24
+    },
+    "prior_parity": {
+      "passed": 24
+    },
+    "typecheck": "passed",
+    "production_build": "passed after restart; existing chunk size warning",
+    "final_full": {
+      "passed": 1456,
+      "skipped": 3,
+      "failed": 1,
+      "seconds": 197.59,
+      "failure": "tests/test_settings_service.py::test_scheduler_runs_every_target_then_index: ScheduledIndex.mode missing (pre-existing)"
+    }
+  },
+  "sensitive_active_rule_followup": {
+    "before": {
+      "elapsed_ms": 4041.19262399945,
+      "total": 80000,
+      "returned": 50,
+      "rule": "one nonmatching DLP contains rule"
+    },
+    "after": {
+      "elapsed_ms": 1050.388830999509,
+      "total": 80000,
+      "returned": 50,
+      "rule": "one nonmatching DLP contains rule"
+    },
+    "provenance": "Remeasured after restart: JSON/per-output candidate scans versus one path-index batch, same 80K DLP candidates."
+  }
+}

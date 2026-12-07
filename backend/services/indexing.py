@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sqlite3
+from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Callable
@@ -547,7 +548,8 @@ class IndexService:
         final = self.directory / "app_cache.db"
         from backend.services.sensitive_display_index import SensitiveDisplayIndex
         store = SensitiveDisplayIndex(self.root)
-        with self._connect(final) as db:
+        with closing(self._connect(final)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             for table in ("sensitive_files_index", "sensitive_sites_index"):
                 db.execute(f"CREATE TABLE IF NOT EXISTS {table} (dedupe_key TEXT PRIMARY KEY, source TEXT, category TEXT, event_time TEXT, search_text TEXT, record_json TEXT, source_file TEXT)")
                 if "source_file" not in {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:

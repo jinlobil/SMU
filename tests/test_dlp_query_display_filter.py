@@ -117,6 +117,10 @@ def test_legacy_hidden_flags_and_missing_groups_reappear_without_restoring_index
  with sqlite3.connect(tmp_path/'cache/index/app_cache.db') as db:
   db.execute('UPDATE sensitive_display_records SET visible=0')
   db.execute('DELETE FROM sensitive_files_index')
+  db.execute("DELETE FROM sensitive_display_metadata WHERE key LIKE 'complete:%'")
+ # A v5 persisted catalog is rebuilt once by the explicit startup upgrade, not a rule save/query.
+ with sqlite3.connect(timeline.index_path) as db:db.execute('PRAGMA user_version=5')
+ timeline.initialize()
  before=dump(tmp_path)
  assert timeline.counts('','',{'File'})['totalEvents']==33
  assert timeline.search('','',{'File'})['groups']

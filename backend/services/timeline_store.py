@@ -5,6 +5,8 @@ import json
 import logging
 import sqlite3
 import time
+import threading
+from functools import wraps
 from collections import Counter
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -13,7 +15,7 @@ from backend.services.event_display_exceptions import EventDisplayExceptionServi
 from backend.services.endpoints import normalize_key as identity_key
 from backend.services.timeline_lock import TimelineUnavailable, writer_lock
 
-VERSION=5
+VERSION=6
 FIELDS=('time','source','user','userId','dept','asset','event','direction','peer','summary','indicator')
 log=logging.getLogger('smu.timeline.performance')
 
@@ -34,12 +36,39 @@ def cursor_decode(value):
     except Exception as exc:raise ValueError('Cursor 형식이 올바르지 않습니다.') from exc
 
 
+def traced_page(method):
+    @wraps(method)
+    def run(self,*args,**kwargs):
+        setup=[];self._sql_trace.statements=setup
+        try:
+            result=method(self,*args,**kwargs)
+            metrics=result['metrics'];metrics['data_query_count']=metrics['query_count']
+            metrics['sql_query_count']=metrics['data_query_count']+sum(not sql.lstrip().startswith('--') for sql in setup)
+            log.info('[TimelineSearch] phase=first_response_ready sql_query_count=%s data_query_count=%s first_response_ms=%.3f',metrics['sql_query_count'],metrics['data_query_count'],metrics['first_response_ms'])
+            return result
+        finally:del self._sql_trace.statements
+    return run
+
+
+def traced_count(method):
+    @wraps(method)
+    def run(self,*args,**kwargs):
+        statements=[];self._sql_trace.statements=statements
+        try:
+            result=method(self,*args,**kwargs)
+            result['sql_query_count']=sum(not sql.lstrip().startswith('--') for sql in statements)
+            log.info('[TimelineSearch] phase=count_response_ready count_kind=%s sql_query_count=%s',kwargs.get('count_kind',args[5] if len(args)>5 else 'all'),result['sql_query_count'])
+            return result
+        finally:del self._sql_trace.statements
+    return run
+
+
 class TimelineStore:
     def __init__(self,root,owner):
         self.root=Path(root);self.path=self.root/'cache/index/timeline_index.db';self.raw_path=self.path.with_name('timeline_raw.db');self.owner=owner
         self.exceptions=EventDisplayExceptionService(root)
         self.lock=writer_lock(self.path.with_suffix('.writer.lock'))
-        self._raw_writers={}
+        self._raw_writers={};self._sql_trace=threading.local()
         self.initialization_status=None
         self._progress=None;self._cancelled=None;self._progress_total=None
 
@@ -73,6 +102,8 @@ class TimelineStore:
         with guard:
             try:
                 db=sqlite3.connect(self.path if write else self.path.resolve().as_uri()+'?mode=ro',uri=not write,timeout=5)
+                traced=getattr(self._sql_trace,'statements',None)
+                if traced is not None:db.set_trace_callback(traced.append)
                 db.row_factory=sqlite3.Row;db.execute('PRAGMA busy_timeout=5000')
                 if write:
                     raw=sqlite3.connect(self.raw_path,timeout=5)
@@ -102,7 +133,7 @@ class TimelineStore:
         self.notify('schema')
         statements=[
             '''CREATE TABLE IF NOT EXISTS timeline_events(event_id TEXT PRIMARY KEY,group_id TEXT NOT NULL,time TEXT NOT NULL,source TEXT NOT NULL,user TEXT,user_id TEXT,dept TEXT,asset TEXT,event TEXT,direction TEXT,peer TEXT,summary TEXT,indicator TEXT,email TEXT,principal TEXT,source_file TEXT,original_user TEXT,original_dept TEXT,paths TEXT,visible INTEGER NOT NULL DEFAULT 1)''',
-            'CREATE INDEX IF NOT EXISTS idx_timeline_group_time ON timeline_events(group_id,visible,time DESC,event_id DESC)',
+            'CREATE INDEX IF NOT EXISTS idx_timeline_group_time ON timeline_events(group_id,time DESC,event_id DESC)',
             'CREATE INDEX IF NOT EXISTS idx_timeline_source_time ON timeline_events(source,visible,time DESC,event_id DESC)',
             'CREATE INDEX IF NOT EXISTS idx_timeline_source_file ON timeline_events(source_file)',
             'CREATE INDEX IF NOT EXISTS idx_timeline_asset ON timeline_events(asset COLLATE NOCASE)',
@@ -113,13 +144,22 @@ class TimelineStore:
             "CREATE VIRTUAL TABLE IF NOT EXISTS timeline_value_fts USING fts5(encoded,content='',tokenize='trigram')",
             'CREATE TABLE IF NOT EXISTS timeline_event_values(event_id TEXT,kind TEXT,value_id INTEGER,PRIMARY KEY(event_id,kind,value_id)) WITHOUT ROWID',
             'CREATE INDEX IF NOT EXISTS idx_timeline_value_events ON timeline_event_values(value_id,kind,event_id)',
-            'CREATE TABLE IF NOT EXISTS timeline_groups(group_id TEXT PRIMARY KEY,bucket TEXT,source TEXT,event TEXT,count INTEGER,latest_time TEXT)',
+            'CREATE TABLE IF NOT EXISTS timeline_groups(group_id TEXT PRIMARY KEY,bucket TEXT,source TEXT,event TEXT,count INTEGER,latest_time TEXT,start_time TEXT,identity TEXT,current INTEGER NOT NULL DEFAULT 1)',
             'CREATE INDEX IF NOT EXISTS idx_timeline_groups_order ON timeline_groups(bucket DESC,source,event,group_id)',
+            'CREATE TABLE IF NOT EXISTS timeline_identity_values(value_id INTEGER PRIMARY KEY)',
+            "CREATE VIRTUAL TABLE IF NOT EXISTS timeline_identity_fts USING fts5(encoded,content='',tokenize='trigram')",
+            'CREATE TABLE IF NOT EXISTS timeline_group_values(value_id INTEGER,group_id TEXT,PRIMARY KEY(value_id,group_id)) WITHOUT ROWID',
+            'CREATE INDEX IF NOT EXISTS idx_timeline_group_values_group ON timeline_group_values(group_id)',
             'CREATE TABLE IF NOT EXISTS timeline_summary(day TEXT,source TEXT,event_count INTEGER,group_count INTEGER,PRIMARY KEY(day,source)) WITHOUT ROWID',
             'CREATE TABLE IF NOT EXISTS timeline_metadata(key TEXT PRIMARY KEY,value TEXT)',
             'CREATE TABLE IF NOT EXISTS timeline_identity_aliases(name_key TEXT,alias TEXT,encoded TEXT,PRIMARY KEY(name_key,alias)) WITHOUT ROWID',
         ]
+        old=db.execute("SELECT sql FROM sqlite_master WHERE name='idx_timeline_group_time'").fetchone()
+        if old and 'visible' in old[0]:db.execute('DROP INDEX idx_timeline_group_time')
         for statement in statements:db.execute(statement)
+        columns={row[1] for row in db.execute('PRAGMA table_info(timeline_groups)')}
+        for name,kind in [('start_time','TEXT'),('identity','TEXT'),('current','INTEGER NOT NULL DEFAULT 1')]:
+            if name not in columns:db.execute('ALTER TABLE timeline_groups ADD COLUMN '+name+' '+kind)
 
     def meta(self,db,key,default=''):
         row=db.execute('SELECT value FROM timeline_metadata WHERE key=?',(key,)).fetchone()
@@ -144,6 +184,7 @@ class TimelineStore:
             result['current_version']=db.execute('PRAGMA user_version').fetchone()[0]
             result['has_events']=bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='timeline_events'").fetchone())
             if result['current_version']!=VERSION:result['reason']='schema_version';return result
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='timeline_identity_fts'").fetchone():result['reason']='identity_index_missing';return result
             if not self.raw_path.exists():result['reason']='raw_missing';return result
             if db.execute('PRAGMA journal_mode').fetchone()[0]!='wal':result['reason']='journal_setup';return result
             raw=sqlite3.connect(self.raw_path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.05)
@@ -182,6 +223,7 @@ class TimelineStore:
                 with self.connection() as db:
                     version=db.execute('PRAGMA user_version').fetchone()[0]
                     has_events=bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='timeline_events'").fetchone())
+                    has_identity_index=bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='timeline_identity_fts'").fetchone())
                 if not has_events:
                     from backend.services.timeline import ALL_SOURCES
                     self.notify('cache_scan')
@@ -190,6 +232,11 @@ class TimelineStore:
                 elif version!=VERSION:
                     self.notify('migration',current_version=version,target_version=VERSION)
                     self.migrate()
+                elif not has_identity_index:
+                    self.notify('identity_index')
+                    with self.connection(True) as db:
+                        db.execute('BEGIN IMMEDIATE')
+                        self.schema(db);self.aggregate_group_values(db)
                 self.notify('metadata')
                 self.synchronize_metadata()
                 self.notify('complete')
@@ -294,7 +341,7 @@ class TimelineStore:
             token=original.get('event_id') or original.get('id')
             key=digest([source_file,*[base.get(field,'') for field in FIELDS],token or '',original.get('raw',{})])
             number=duplicates[key];duplicates[key]+=1
-            identifier=original.get('_migration_event_id') or digest([key,number]);group_id=digest([event['time'][:16],event['source'],event['event']])
+            identifier=original.get('_migration_event_id') or digest([key,number]);group_id=digest([event['time'][:16],event['source'],event['event'],*[base.get(field,'') for field in ('user','userId','dept','asset','email','principal')],'/cache/mailscreen/' in '/'+source_file.replace(chr(92),'/').casefold()])
             old=None if full else db.execute('SELECT group_id FROM timeline_events WHERE event_id=?',(identifier,)).fetchone()
             if old:dirty.add(old[0]);db.execute('DELETE FROM timeline_event_values WHERE event_id=?',(identifier,));db.execute('DELETE FROM timeline_paths WHERE event_id=?',(identifier,))
             visible=1
@@ -314,7 +361,8 @@ class TimelineStore:
         if full:
             self.notify('groups')
             db.execute('DELETE FROM timeline_groups');db.execute('DELETE FROM timeline_summary')
-            db.execute('INSERT INTO timeline_groups SELECT group_id,substr(time,1,16),source,event,COUNT(*),MAX(time) FROM timeline_events GROUP BY group_id')
+            db.execute('INSERT INTO timeline_groups '+self.group_aggregation()+' GROUP BY group_id')
+            self.aggregate_group_values(db)
             self.set_meta(db,'display_filter_storage','query')
             self.notify('summaries')
             db.execute('INSERT INTO timeline_summary SELECT substr(bucket,1,10),source,SUM(count),COUNT(*) FROM timeline_groups GROUP BY substr(bucket,1,10),source')
@@ -322,13 +370,30 @@ class TimelineStore:
         for group in dirty:
             old=db.execute('SELECT * FROM timeline_groups WHERE group_id=?',(group,)).fetchone()
             db.execute('DELETE FROM timeline_groups WHERE group_id=?',(group,))
-            db.execute('INSERT INTO timeline_groups SELECT group_id,substr(time,1,16),source,event,COUNT(*),MAX(time) FROM timeline_events INDEXED BY idx_timeline_group_time WHERE group_id=? GROUP BY group_id',(group,))
+            db.execute('INSERT INTO timeline_groups '+self.group_aggregation()+' INDEXED BY idx_timeline_group_time WHERE group_id=? GROUP BY group_id',(group,))
+            self.aggregate_group_values(db,group)
             new=db.execute('SELECT * FROM timeline_groups WHERE group_id=?',(group,)).fetchone()
             if old:
                 db.execute('UPDATE timeline_summary SET event_count=event_count-?,group_count=group_count-1 WHERE day=? AND source=?',(old['count'],old['bucket'][:10],old['source']))
             if new:
                 db.execute('INSERT INTO timeline_summary VALUES (?,?,?,1) ON CONFLICT(day,source) DO UPDATE SET event_count=event_count+excluded.event_count,group_count=group_count+1',(new['bucket'][:10],new['source'],new['count']))
         db.execute('DELETE FROM timeline_summary WHERE event_count<=0')
+
+    @staticmethod
+    def group_aggregation():
+        return "SELECT group_id,substr(time,1,16),source,event,COUNT(*),MAX(time),MIN(time),MIN(user),MIN(CASE WHEN source='Outbound Mail' AND instr('/'||lower(replace(COALESCE(source_file,''),char(92),'/')),'/cache/mailscreen/')>0 THEN 0 ELSE 1 END) FROM timeline_events"
+
+    def aggregate_group_values(self,db,group=None):
+        if group is None:
+            db.execute("INSERT INTO timeline_identity_fts(timeline_identity_fts) VALUES ('delete-all')")
+            db.execute('DELETE FROM timeline_identity_values')
+        db.execute('DELETE FROM timeline_group_values'+(' WHERE group_id=?' if group else ''),(group,) if group else ())
+        db.execute("INSERT OR IGNORE INTO timeline_group_values SELECT l.value_id,g.group_id FROM timeline_groups g JOIN timeline_event_values l ON l.event_id=(SELECT event_id FROM timeline_events e WHERE e.group_id=g.group_id ORDER BY e.time DESC,e.event_id DESC LIMIT 1) WHERE l.kind='identity'"+(' AND g.group_id=?' if group else ''),(group,) if group else ())
+
+        wanted="SELECT DISTINCT v.value_id,v.value FROM timeline_group_values gv JOIN timeline_values v ON v.value_id=gv.value_id"+(' WHERE gv.group_id=?' if group else '')
+        for identifier,value in db.execute(wanted,(group,) if group else ()):
+            if db.execute('INSERT OR IGNORE INTO timeline_identity_values VALUES (?)',(identifier,)).rowcount:
+                db.execute('INSERT INTO timeline_identity_fts(rowid,encoded) VALUES (?,?)',(identifier,encoded(value)))
 
     def bump(self,db):self.set_meta(db,'revision',int(self.meta(db,'revision','0'))+1)
 
@@ -386,6 +451,9 @@ class TimelineStore:
                 processed+=1
                 if processed%1000==0:self.notify('identity_remap',processed)
             self.notify('identity_remap',processed)
+            for group in dirty:
+                db.execute('UPDATE timeline_groups SET identity=(SELECT MIN(user) FROM timeline_events WHERE group_id=?) WHERE group_id=?',(group,group))
+                self.aggregate_group_values(db,group)
             self._identity_aliases(db,aliases)
             self.set_meta(db,'identity_catalog',json.dumps(catalog,ensure_ascii=False));self.set_meta(db,'identity_stamp',stamp);self.bump(db)
 
@@ -402,14 +470,15 @@ class TimelineStore:
             if kind=='identity':
                 terms="SELECT ? AS value,? AS encoded UNION SELECT alias,encoded FROM timeline_identity_aliases WHERE name_key=?"
                 ctes.append(('user_terms',terms,[identity_key(text),encoded(identity_key(text)),identity_key(text)]))
-                query="SELECT v.value_id FROM user_terms t JOIN timeline_values v ON v.value=t.value UNION SELECT f.rowid FROM user_terms t CROSS JOIN timeline_value_fts f WHERE timeline_value_fts MATCH ('\"'||t.encoded||'\"')"
+                query="SELECT v.value_id FROM user_terms t JOIN timeline_values v ON v.value=t.value UNION SELECT f.rowid FROM user_terms t CROSS JOIN timeline_identity_fts f WHERE timeline_identity_fts MATCH ('\"'||t.encoded||'\"')"
                 ctes.append((name,query,[]))
             else:
                 ctes.append((name,"SELECT value_id FROM timeline_values WHERE value=? UNION SELECT rowid FROM timeline_value_fts WHERE timeline_value_fts MATCH ?",[normalized(text),'"'+encoded(text)+'"']))
             # Probe this event's few indexed links, then test the FTS ID set.
             # Using value_id as a third PK seek would repeat thousands of probes
             # for broad keywords; unary + keeps the event_id/kind prefix seek.
-            clauses.append(f"EXISTS (SELECT 1 FROM timeline_event_values l WHERE l.event_id={alias}.event_id AND l.kind='{kind}' AND +l.value_id IN (SELECT value_id FROM {name}))")
+            if kind=='identity':clauses.append(f"{alias}.group_id IN (SELECT gv.group_id FROM {name} JOIN timeline_group_values gv ON gv.value_id={name}.value_id)")
+            else:clauses.append(f"EXISTS (SELECT 1 FROM timeline_event_values l WHERE l.event_id={alias}.event_id AND l.kind='{kind}' AND +l.value_id IN (SELECT value_id FROM {name}))")
         return ctes,' AND '.join(clauses),params
 
     @staticmethod
@@ -430,19 +499,32 @@ class TimelineStore:
         db.create_function('display_path_excluded',2,matcher.matches_path,deterministic=True)
         return matcher
 
+    def group_predicate(self,user,keyword,sources,matcher):
+        ctes,where,params=self.predicate(user,keyword,sources,display_filter=matcher)
+        clauses=['g.current=1'];group_params=[]
+        if sources is not None:
+            clauses.append('g.source IN ('+','.join('?' for _ in sources)+')' if sources else '0')
+            group_params.extend(sorted(sources))
+        if user.strip():clauses.append('g.group_id IN (SELECT gv.group_id FROM q0 JOIN timeline_group_values gv ON gv.value_id=q0.value_id)')
+        if keyword.strip() or matcher:
+            clauses.append('EXISTS(SELECT 1 FROM timeline_events e WHERE e.group_id=g.group_id AND '+where+' LIMIT 1)')
+            group_params.extend(params)
+        return ctes,' AND '.join(clauses),group_params,where,params
+
+    @traced_page
     def page(self,user,keyword,sources,cursor=None,limit=100):
-        started=time.perf_counter();identity_ms=self.ensure();prepared=time.perf_counter();limit=min(100,max(1,limit))
+        started=time.perf_counter();log.info('[TimelineSearch] phase=request_start query_user=%s',json.dumps(user[:128],ensure_ascii=False))
+        self.ensure();prepared=time.perf_counter();limit=min(100,max(1,limit))
         with self.connection() as db:
+            statements=[];db.set_trace_callback(statements.append)
             matcher=self.display_filter(db);query_key=self.query_key(user,keyword,sources,matcher.version)
-            statements=[];db.set_trace_callback(statements.append);metadata=dict(db.execute("SELECT key,value FROM timeline_metadata WHERE key IN ('revision','display_filter_storage')"));revision=metadata['revision'];complete_catalog=metadata.get('display_filter_storage')=='query'
-            ctes,where,params=self.predicate(user,keyword,sources,display_filter=matcher)
-            candidate_guard=''
-            if user.strip():
-                # Reverse identity links narrow candidate groups before ordered group pagination.
-                # This avoids walking unrelated groups/events for selective user searches.
-                ctes.append(('identity_events',"SELECT DISTINCT l.event_id FROM q0 JOIN timeline_event_values l INDEXED BY idx_timeline_value_events ON l.value_id=q0.value_id AND l.kind='identity'",[]))
-                ctes.append(('candidate_groups',f'SELECT DISTINCT e.group_id FROM identity_events c CROSS JOIN timeline_events e INDEXED BY sqlite_autoindex_timeline_events_1 WHERE e.event_id=c.event_id AND {where}',list(params)))
-                candidate_guard='g.group_id IN (SELECT group_id FROM candidate_groups)'
+            identity_started=time.perf_counter()
+            metadata=db.execute("SELECT value,(SELECT COUNT(*) FROM (SELECT ? AS alias UNION SELECT alias FROM timeline_identity_aliases WHERE name_key=?)),(SELECT COUNT(*) FROM timeline_identity_values i JOIN timeline_values v ON v.value_id=i.value_id WHERE v.value=?) FROM timeline_metadata WHERE key='revision'",(identity_key(user),identity_key(user),normalized(user))).fetchone()
+            revision=metadata[0];resolved=metadata[1] if user.strip() else 0
+            identity_ms=(time.perf_counter()-identity_started)*1000
+            strategy=('identity' if metadata[1]>1 or metadata[2] else 'partial_index') if user.strip() else 'fts' if keyword.strip() else 'summary'
+            log.info('[TimelineSearch] phase=identity_resolved strategy=%s resolved_ids=%s partial_index_compat=true group_limit=%s preview_limit=5 identity_ms=%.3f',strategy,resolved,limit,identity_ms)
+            ctes,group_where,group_params,where,params=self.group_predicate(user,keyword,sources,matcher)
             seek='';seek_params=[]
             if cursor:
                 token=cursor_decode(cursor)
@@ -450,36 +532,39 @@ class TimelineStore:
                 if len(token['last'])!=4:raise ValueError('Group Cursor 형식이 올바르지 않습니다.')
                 bucket,source,event,gid=token['last']
                 seek=' AND (g.bucket<? OR (g.bucket=? AND (g.source,g.event,g.group_id)>(?,?,?)))';seek_params=[bucket,bucket,source,event,gid]
-            catalog='timeline_groups'
-            if not complete_catalog:
-                # Legacy catalogs omitted groups whose persisted visible flag was zero.
-                # Recover them in the read query, without restoring or rewriting the Index.
-                ctes.append(('display_groups',f'SELECT e.group_id,substr(e.time,1,16) bucket,e.source,e.event,NULL count FROM timeline_events e WHERE {where} GROUP BY e.group_id',list(params)))
-                catalog='display_groups'
-            membership=candidate_guard or f'EXISTS(SELECT 1 FROM timeline_events e INDEXED BY idx_timeline_group_time WHERE e.group_id=g.group_id AND {where} LIMIT 1)'
-            sql=self.with_clause(ctes)+f'SELECT g.* FROM {catalog} g WHERE {membership}{seek} ORDER BY g.bucket DESC,g.source,g.event,g.group_id LIMIT ?'
-            groups=db.execute(sql,(*self.cte_params(ctes),*([] if candidate_guard else params),*seek_params,limit+1)).fetchall();fetched=time.perf_counter();has_more=len(groups)>limit;groups=groups[:limit]
-            output=[]
-            # One SQL statement, 100 bounded index seeks; never rank/load all members of a Group.
+            query_started=time.perf_counter()
+            groups=db.execute(self.with_clause(ctes)+f'SELECT g.* FROM timeline_groups g WHERE {group_where}{seek} ORDER BY g.bucket DESC,g.source,g.event,g.group_id LIMIT ?',[*self.cte_params(ctes),*group_params,*seek_params,limit+1]).fetchall()
+            fetched=time.perf_counter();group_ms=(fetched-query_started)*1000;has_more=len(groups)>limit;groups=groups[:limit]
+            filtered=bool(keyword.strip() or matcher);group_counts={}
+            # Selected identity-homogeneous Groups already passed the identity predicate.
+            # Repeating the identity dictionary join in each UNION branch rebuilt the same set 100 times.
+            preview_ctes,preview_where,preview_filter_params=self.predicate('',keyword,sources,display_filter=matcher)
+            # Only arbitrary keyword/display filters need a selected-page batch aggregate.
+            # Ordinary identity groups carry their exact count in timeline_groups.
+            if groups and filtered:
+                ids=[g['group_id'] for g in groups]
+                group_counts=dict(db.execute(self.with_clause(preview_ctes)+f'SELECT e.group_id,COUNT(*) FROM timeline_events e WHERE e.group_id IN ({",".join("?" for _ in ids)}) AND {preview_where} GROUP BY e.group_id',[*self.cte_params(preview_ctes),*ids,*preview_filter_params]))
+            preview_started=time.perf_counter();by_group={}
             if groups:
-                preview_parts=[];preview_params=[]
+                parts=[];preview_params=[]
                 for group in groups:
-                    preview_parts.append(f'SELECT * FROM (SELECT e.* FROM timeline_events e INDEXED BY idx_timeline_group_time WHERE e.group_id=? AND {where} ORDER BY e.time DESC,e.event_id DESC LIMIT 6)')
-                    preview_params.extend([group['group_id'],*params])
-                previews=db.execute(self.with_clause(ctes)+' UNION ALL '.join(preview_parts),[*self.cte_params(ctes),*preview_params]).fetchall()
-                by_group={}
-                for row in previews:by_group.setdefault(row['group_id'],[]).append(row)
-                for group in groups:
-                    rows=by_group.get(group['group_id'],[]);items=[self.public(row) for row in rows[:5]]
-                    next_cursor=cursor_encode({'query':query_key,'revision':revision,'group':group['group_id'],'last':[rows[4]['time'],rows[4]['event_id']]}) if len(rows)>5 else None
-                    output.append({'group_id':group['group_id'],'bucket':group['bucket'],'source':group['source'],'event':group['event'],'count':group['count'] if group['source']!='Outbound Mail' and complete_catalog and not matcher and not user.strip() and not keyword.strip() else None,'total_count':group['count'] if group['source']!='Outbound Mail' and complete_catalog and not matcher else None,'preview_items':items,'event_cursor':next_cursor})
+                    parts.append(f'SELECT * FROM (SELECT e.* FROM timeline_events e INDEXED BY idx_timeline_group_time WHERE e.group_id=? AND {preview_where} ORDER BY e.time DESC,e.event_id DESC LIMIT 6)')
+                    preview_params.extend([group['group_id'],*preview_filter_params])
+                for row in db.execute(self.with_clause(preview_ctes)+' UNION ALL '.join(parts),[*self.cte_params(preview_ctes),*preview_params]):by_group.setdefault(row['group_id'],[]).append(row)
+            preview_ms=(time.perf_counter()-preview_started)*1000;serialize_started=time.perf_counter();output=[]
+            for group in groups:
+                rows=by_group.get(group['group_id'],[]);items=[self.public(row) for row in rows[:5]]
+                next_event=cursor_encode({'query':query_key,'revision':revision,'group':group['group_id'],'last':[rows[4]['time'],rows[4]['event_id']]}) if len(rows)>5 else None
+                output.append({'group_id':group['group_id'],'bucket':group['bucket'],'source':group['source'],'event':group['event'],'identity':group['identity'],'start_time':group['start_time'],'end_time':group['latest_time'],'count':group_counts.get(group['group_id'],0) if filtered else group['count'],'count_origin':'filtered_batch' if filtered else 'precomputed','total_count':group['count'],'preview_items':items,'event_cursor':next_event})
+            group_serialize_ms=(time.perf_counter()-serialize_started)*1000
             bounds=db.execute('SELECT MIN(day),MAX(day) FROM timeline_summary').fetchone()
             next_cursor=cursor_encode({'query':query_key,'revision':revision,'last':[groups[-1]['bucket'],groups[-1]['source'],groups[-1]['event'],groups[-1]['group_id']]}) if has_more else None
-            ready=time.perf_counter()
         result={'groups':output,'pagination':{'limit':limit,'next_cursor':next_cursor,'totalEvents':None,'totalGroups':None},'bounds':list(bounds) if bounds and bounds[0] else None,'source':'sqlite-index','counts_pending':True}
-        result['metrics']={'search_prepare_ms':(prepared-started)*1000,'search_index_ms':(fetched-prepared)*1000,'group_fetch_ms':(fetched-prepared)*1000,'preview_fetch_ms':(ready-fetched)*1000,'count_ms':0,'raw_fetch_ms':0,'identity_ms':identity_ms,'serialize_ms':0,'total_ms':(ready-started)*1000,'returned_groups':len(output),'returned_preview_events':sum(len(group['preview_items']) for group in output),'query_count':sum(not statement.lstrip().startswith('--') for statement in statements),'cursor_fetch_count':int(bool(cursor))}
+        result['metrics']={'strategy':strategy,'resolved_ids':resolved,'identity_ms':identity_ms,'search_prepare_ms':(prepared-started)*1000,'search_index_ms':group_ms,'group_fetch_ms':group_ms,'group_query_ms':group_ms,'preview_fetch_ms':preview_ms,'preview_query_ms':preview_ms,'group_serialize_ms':group_serialize_ms,'count_ms':0,'raw_fetch_ms':0,'serialize_ms':0,'returned_groups':len(output),'total_groups':len(output),'returned_preview_events':sum(len(g['preview_items']) for g in output),'query_count':sum(not statement.lstrip().startswith('--') for statement in statements),'cursor_fetch_count':int(bool(cursor))}
         before=time.perf_counter();result['metrics']['payload_bytes']=len(json.dumps(result,ensure_ascii=False).encode());result['metrics']['serialize_ms']=(time.perf_counter()-before)*1000
-        log.debug('timeline page metrics=%s',result['metrics']);return result
+        result['metrics']['first_response_ms']=result['metrics']['total_ms']=(time.perf_counter()-started)*1000
+        result['metrics']['data_query_count']=result['metrics']['query_count']
+        log.info('[TimelineSearch] phase=groups_ready metrics=%s',result['metrics']);return result
 
     def group_page(self,group,user,keyword,sources,cursor=None):
         self.ensure()
@@ -496,23 +581,33 @@ class TimelineStore:
             next_cursor=cursor_encode({'query':key,'revision':revision,'group':group,'last':[rows[-1]['time'],rows[-1]['event_id']]}) if more else None
             return {'items':[self.public(row) for row in rows],'next_cursor':next_cursor,'limit':20}
 
-    def counts(self,user,keyword,sources,groups=(),include_totals=True):
-        started=time.perf_counter();self.ensure()
+    @traced_count
+    def counts(self,user,keyword,sources,groups=(),include_totals=True,count_kind='all'):
+        started=time.perf_counter();self.ensure();events=total_groups=None;event_ms=group_ms=0.0
         with self.connection() as db:
-            matcher=self.display_filter(db)
-            if not include_totals:events=total_groups=None
-            elif not matcher and sources is not None and 'Outbound Mail' not in sources and self.meta(db,'display_filter_storage')=='query' and not user.strip() and not keyword.strip():
-                clause=' WHERE source IN ('+','.join('?' for _ in sources)+')' if sources else ' WHERE 0'
-                row=db.execute('SELECT COALESCE(SUM(event_count),0),COALESCE(SUM(group_count),0) FROM timeline_summary'+clause,tuple(sorted(sources))).fetchone();events,total_groups=row
-            else:
-                ctes,where,params=self.predicate(user,keyword,sources,display_filter=matcher)
-                events,total_groups=db.execute(self.with_clause(ctes)+f'SELECT COUNT(*),COUNT(DISTINCT e.group_id) FROM timeline_events e WHERE {where}',[*self.cte_params(ctes),*params]).fetchone()
+            matcher=self.display_filter(db);ctes,group_where,group_params,where,params=self.group_predicate(user,keyword,sources,matcher)
+            summary=not keyword.strip() and not matcher
+            base=self.with_clause(ctes)
+            if include_totals and count_kind in {'all','events'}:
+                before=time.perf_counter()
+                sql=f'SELECT COALESCE(SUM(g.count),0) FROM timeline_groups g WHERE {group_where}' if summary else f'SELECT COUNT(*) FROM timeline_events e WHERE {where}'
+                events=db.execute(base+sql,[*self.cte_params(ctes),*(group_params if summary else params)]).fetchone()[0]
+                event_ms=(time.perf_counter()-before)*1000
+                log.info('[TimelineSearch] phase=event_count_ready event_count_ms=%.3f',event_ms)
+            if include_totals and count_kind in {'all','groups'}:
+                before=time.perf_counter()
+                sql=f'SELECT COUNT(*) FROM timeline_groups g WHERE {group_where}' if summary else f'SELECT COUNT(DISTINCT e.group_id) FROM timeline_events e WHERE {where}'
+                total_groups=db.execute(base+sql,[*self.cte_params(ctes),*(group_params if summary else params)]).fetchone()[0]
+                group_ms=(time.perf_counter()-before)*1000
+                log.info('[TimelineSearch] phase=group_count_ready group_count_ms=%.3f',group_ms)
             group_counts={}
             if groups:
-                ctes,where,params=self.predicate(user,keyword,sources,display_filter=matcher);ids=list(groups)[:100]
-                group_counts={row[0]:row[1] for row in db.execute(self.with_clause(ctes)+f'SELECT e.group_id,COUNT(*) FROM timeline_events e INDEXED BY idx_timeline_group_time WHERE e.group_id IN ({",".join("?" for _ in ids)}) AND {where} GROUP BY e.group_id',[*self.cte_params(ctes),*ids,*params])}
-        elapsed=(time.perf_counter()-started)*1000;log.debug('timeline count count_ms=%.3f',elapsed)
-        return {'totalEvents':events,'totalGroups':total_groups,'groupCounts':group_counts,'count_ms':elapsed}
+                ids=list(groups)[:100]
+                if summary:
+                    group_counts=dict(db.execute(base+f'SELECT g.group_id,g.count FROM timeline_groups g WHERE g.group_id IN ({",".join("?" for _ in ids)}) AND {group_where}',[*self.cte_params(ctes),*ids,*group_params]))
+                else:
+                    group_counts=dict(db.execute(base+f'SELECT e.group_id,COUNT(*) FROM timeline_events e WHERE e.group_id IN ({",".join("?" for _ in ids)}) AND {where} GROUP BY e.group_id',[*self.cte_params(ctes),*ids,*params]))
+        return {'totalEvents':events,'totalGroups':total_groups,'groupCounts':group_counts,'event_count_ms':event_ms,'group_count_ms':group_ms,'count_ms':(time.perf_counter()-started)*1000}
 
     def raw(self,identifier):
         started=time.perf_counter();self.ensure()
