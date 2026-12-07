@@ -15,7 +15,6 @@ def _database(root: Path, rows: list[tuple]) -> None:
     with sqlite3.connect(path) as connection:
         connection.execute("CREATE TABLE timeline_events (time TEXT, source TEXT, user TEXT, user_id TEXT, dept TEXT, asset TEXT, event TEXT, direction TEXT, peer TEXT, summary TEXT, indicator TEXT, raw_json TEXT)")
         connection.executemany("INSERT INTO timeline_events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
-    TimelineService(root).initialize()
 
 
 def test_search_all_is_not_limited_by_timeline_group_item_cap(tmp_path: Path) -> None:

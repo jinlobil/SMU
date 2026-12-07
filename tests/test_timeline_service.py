@@ -10,13 +10,11 @@ from backend.services.timeline import TimelineService
 
 def test_timeline_search_groups_sources_and_filters_identity(tmp_path: Path):
     path = tmp_path / "cache/detections/2026-07-22.json"; path.parent.mkdir(parents=True); path.write_text(json.dumps([{"time": "2026-07-22T01:01:10Z", "sensor": {"type": "endpoint"}, "detectionDescription": {"createdReasonId": "Rule"}, "rawData": {"meta_hostname": "PC-1", "process_name": "bad.exe"}}, {"time": "2026-07-22T01:01:30Z", "sensor": {"type": "endpoint"}, "detectionDescription": {"createdReasonId": "Rule"}, "rawData": {"meta_hostname": "PC-1", "process_name": "bad.exe"}}]), encoding="utf-8")
-    TimelineService(tmp_path).initialize()
     result = TimelineService(tmp_path).search("PC-1", "bad.exe", {"Detection"})
-    assert result["pagination"]["totalEvents"] is None
-    assert TimelineService(tmp_path).counts("PC-1", "bad.exe", {"Detection"})["totalEvents"] == 2
-    assert result["pagination"]["totalGroups"] is None
-    assert result["groups"][0]["total_count"] == 2
-    assert result["source"] == "sqlite-index"
+    assert result["pagination"]["totalEvents"] == 2
+    assert result["pagination"]["totalGroups"] == 1
+    assert result["groups"][0]["count"] == 2
+    assert result["source"] == "cache-scan"
 
 
 def test_timeline_search_uses_existing_sqlite_index(tmp_path: Path):
@@ -32,12 +30,10 @@ def test_timeline_search_uses_existing_sqlite_index(tmp_path: Path):
             ("key", "Detection", "2026-07-22 10:00:00", "2026-07-22 10:00", "홍길동", "hong", "보안팀", "PC-1", "Rule", "Host", "10.0.0.1", "bad.exe", "hash", "cache.json", 0),
         )
 
-    TimelineService(tmp_path).initialize()
     result = TimelineService(tmp_path).search("hong", "bad.exe", {"Detection"})
 
     assert result["source"] == "sqlite-index"
-    assert result["pagination"]["totalEvents"] is None
-    assert len(result["groups"][0]["preview_items"]) == 1
+    assert result["pagination"]["totalEvents"] == 1
 
 
 def test_timeline_korean_name_search_finds_outbound_login_alias(tmp_path: Path):
@@ -53,12 +49,10 @@ def test_timeline_korean_name_search_finds_outbound_login_alias(tmp_path: Path):
             "성공", "bskim@locknlock.com → receiver@example.com", "receiver@example.com", "출장 항공권 견적", "None",
         ))
 
-    TimelineService(tmp_path).initialize()
     result = TimelineService(tmp_path).search("김범수", "", {"Outbound Mail"})
 
-    assert result["pagination"]["totalEvents"] is None
-    assert len(result["groups"][0]["preview_items"]) == 1
-    assert result["groups"][0]["preview_items"][0]["user"] == "김범수"
+    assert result["pagination"]["totalEvents"] == 1
+    assert result["groups"][0]["items"][0]["user"] == "김범수"
 
 
 def test_timeline_index_returns_raw_payload_when_available(tmp_path: Path):
@@ -70,11 +64,9 @@ def test_timeline_index_returns_raw_payload_when_available(tmp_path: Path):
             "2026-07-24", "File", "김범수", "bskim", "IT", "PC1", "탐지", "Host", "10.0.0.1", "계약서", "hash", json.dumps({"filename":"계약서.pdf"}),
         ))
 
-    TimelineService(tmp_path).initialize()
     result = TimelineService(tmp_path).search("김범수", "", {"File"})
 
-    assert "raw" not in result["groups"][0]["preview_items"][0]
-    assert TimelineService(tmp_path).raw_event(result["groups"][0]["preview_items"][0]["event_id"])["filename"] == "계약서.pdf"
+    assert result["groups"][0]["items"][0]["raw"]["filename"] == "계약서.pdf"
 
 
 def test_timeline_sql_paginates_groups_before_loading_items(tmp_path: Path):
@@ -88,14 +80,12 @@ def test_timeline_sql_paginates_groups_before_loading_items(tmp_path: Path):
                 rows.append((f"2026-07-24 14:0{minute}:{second % 60:02d}", "Detection", "kim", "kim", "IT", "PC1", f"Rule-{minute}", "Host", "10.0.0.1", "needle", "hash", "{}"))
         connection.executemany("INSERT INTO timeline_events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
 
-    service=TimelineService(tmp_path)
-    service.initialize()
-    first=service.search("kim","needle",{"Detection"},limit=1)
-    result=service.search("kim","needle",{"Detection"},limit=1,cursor=first["pagination"]["next_cursor"])
+    result = TimelineService(tmp_path).search("kim", "needle", {"Detection"}, offset=1, limit=1)
+
+    assert result["pagination"] == {"offset": 1, "limit": 1, "totalGroups": 3, "totalEvents": 360}
     assert len(result["groups"]) == 1
-    assert result["groups"][0]["group_id"] != first["groups"][0]["group_id"]
-    assert len(result["groups"][0]["preview_items"]) == 5
-    assert service.counts("kim","needle",{"Detection"})["totalEvents"] == 360
+    assert result["groups"][0]["count"] == 120
+    assert len(result["groups"][0]["items"]) == 100
     assert result["source"] == "sqlite-index"
 
 
@@ -128,10 +118,9 @@ def test_timeline_hydrates_raw_payload_from_cache_for_legacy_index(tmp_path: Pat
             "receiver@example.com", "출장 견적", "quote.pdf",
         ))
 
-    TimelineService(tmp_path).initialize()
     result = TimelineService(tmp_path).search("김범수", "", {"Outbound Mail"})
 
-    assert TimelineService(tmp_path).raw_event(result["groups"][0]["preview_items"][0]["event_id"]) == original
+    assert result["groups"][0]["items"][0]["raw"] == original
 
 
 def test_timeline_all_events_includes_outbound_and_dlp(tmp_path: Path):
@@ -163,6 +152,5 @@ def test_timeline_search_all_uses_same_source_user_and_keyword_filters(tmp_path:
             ("2026-09-02", "Firewall", "kim", "kim", "IT", "FW", "B", "Host", "", "needle", "", "{}"),
             ("2026-09-03", "Detection", "lee", "lee", "IT", "PC2", "C", "Host", "", "needle", "", "{}"),
         ])
-    TimelineService(tmp_path).initialize()
     events = TimelineService(tmp_path).search_all("kim", "needle", {"Detection"})
     assert [(event["source"], event["user"]) for event in events] == [("Detection", "kim")]
