@@ -88,7 +88,7 @@ def test_refresh_file_records_index_identity_timeline_and_filter_are_cache_only(
  detail=sensitive.detail('files',listing['items'][0]['id'],{'Outbound Mail'})
  assert detail['raw']['attachment']['x_sophos_email_id']=='mail-a'
  rules=EventDisplayExceptionService(tmp_path);rule,_=rules.save(dict(name='one file',source='Outbound Mail',matching='exact',value='a.bin'))
- assert sensitive.query('files','','',{'Outbound Mail'},0,100)['total']==2
+ assert sensitive.query('files','','',{'Outbound Mail'},0,100)['total']==3  # View-only rules never change API totals.
  rules.delete(rule['id']);assert sensitive.query('files','','',{'Outbound Mail'},0,100)['total']==3
  # Date refresh replaces rather than appends, and normalized source alone drives indexing.
  assert index._source_files_from_fetch_result({'outbound':result})==[str(Path(result['path']).resolve())]

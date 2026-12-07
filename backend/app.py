@@ -28,9 +28,6 @@ from backend.services.detections import DetectionService
 from backend.services.email_security import EmailSecurityService
 from backend.services.transfers import TransferService
 from backend.services.timeline import TimelineService
-from backend.services.timeline_http import TimelineResponseTiming
-from backend.services.timeline_lock import TimelineUnavailable
-from backend.services.timeline_initialization import TimelineInitialization
 from backend.services.event_display_exceptions import EventDisplayExceptionService
 from backend.services.timeline_export import TimelineExportService
 from backend.services.sensitive import SensitiveService, SensitiveIndexUnavailable
@@ -76,7 +73,6 @@ detection_service = DetectionService(PROJECT_ROOT)
 email_security_service = EmailSecurityService(PROJECT_ROOT)
 transfer_service = TransferService(PROJECT_ROOT)
 timeline_service = TimelineService(PROJECT_ROOT)
-timeline_initialization = TimelineInitialization(timeline_service,job_manager)
 timeline_export_service = TimelineExportService(PROJECT_ROOT, timeline_service)
 sensitive_service = SensitiveService(PROJECT_ROOT)
 phase_started = time.perf_counter()
@@ -111,18 +107,12 @@ async def lifespan(_app: FastAPI):
     startup_log.info("Startup timing phase=fastapi_startup_started elapsed_ms=0.0")
     loop = asyncio.get_running_loop()
     previous_exception_handler = install_windows_disconnect_handler(loop)
-    initialization_handle=None
     try:
-        timeline_initialization.prepare()
-        startup_log.info("Startup timing phase=timeline_status_registered elapsed_ms=%.1f",(time.perf_counter()-phase_started)*1000)
         watchdog_manager.start()
         scheduler_service.start()
-        initialization_handle=loop.call_soon(timeline_initialization.start)
         startup_log.info("Startup timing phase=fastapi_startup_complete elapsed_ms=%.1f", (time.perf_counter()-phase_started)*1000)
         yield
     finally:
-        if initialization_handle is not None:initialization_handle.cancel()
-        timeline_initialization.close()
         watchdog_manager.stop.set()
         loop.set_exception_handler(previous_exception_handler)
 
@@ -133,7 +123,6 @@ app = FastAPI(
     description="Local API used by the SMU JavaScript frontend.",
     lifespan=lifespan,
 )
-app.add_middleware(TimelineResponseTiming)
 startup_log.info("Startup timing phase=fastapi_app_created elapsed_ms=%.1f", (time.perf_counter()-phase_started)*1000)
 
 
@@ -212,7 +201,7 @@ def health() -> dict:
         "data": {
             "status": "ok",
             "service": "smu-local-web",
-            "timeline": timeline_initialization.snapshot(),
+            "timeline": timeline_service.index_status(),
             "learnerDashboard": learner_store.dashboard_readiness(),
             "errorLog": str(WEB_ERROR_LOG),
         },
@@ -1063,57 +1052,18 @@ def get_transfer(kind: str, record_id: str, start: date, end: date) -> dict:
     return {"success": True, "data": data}
 
 
-@app.exception_handler(TimelineUnavailable)
-async def timeline_not_ready(_request: Request,exc: TimelineUnavailable):
-    return error_response(str(uuid.uuid4()),"TIMELINE_NOT_READY",str(exc),503)
-
-
-@app.get("/api/timeline/status")
-def timeline_status():
-    return {"success":True,"data":timeline_initialization.snapshot()}
-
-
-@app.post("/api/jobs/timeline-initialize",status_code=202)
-def initialize_timeline():
-    return {"success":True,"data":timeline_initialization.start()}
-
-
 @app.get("/api/timeline")
-def search_timeline(user: str = "", keyword: str = "", sources: str = "Detection,XDR,Email,Outbound Mail,File", offset: int = Query(default=0, ge=0), limit: int = Query(default=100, ge=1, le=100), cursor: str | None = None) -> dict:
+def search_timeline(user: str = "", keyword: str = "", sources: str = "Detection,XDR,Email,Outbound Mail,File", offset: int = Query(default=0, ge=0), limit: int = Query(default=250, ge=1, le=500)) -> dict:
     if not user.strip() and not keyword.strip():
         request_id = str(uuid.uuid4()); return error_response(request_id, "TIMELINE_SEARCH_REQUIRED", "User or keyword is required", 400)
     try:
         selected_sources = {source.strip() for source in sources.split(",") if source.strip()}
         if not selected_sources: raise ValueError("At least one source is required")
-        data = timeline_service.search(user, keyword, selected_sources, offset, limit, cursor)
+        data = timeline_service.search(user, keyword, selected_sources, offset, limit)
     except ValueError as exc:
         request_id = str(uuid.uuid4()); log.error("Timeline query rejected request_id=%s error=%s", request_id, exc)
         return error_response(request_id, "INVALID_TIMELINE_QUERY", str(exc), 400)
     return {"success": True, "data": data}
-
-
-@app.get("/api/timeline/groups/{group_id}")
-def timeline_group(group_id: str,user: str="",keyword: str="",sources: str="File",cursor: str | None=None):
-    try:
-        return {"success":True,"data":timeline_service.group_events(group_id,user,keyword,set(sources.split(",")),cursor)}
-    except ValueError as exc:
-        return error_response(str(uuid.uuid4()),"INVALID_CURSOR",str(exc),400)
-
-
-@app.get("/api/timeline/raw/{event_id}")
-def timeline_raw(event_id: str):
-    try:return {"success":True,"data":timeline_service.raw_event(event_id)}
-    except KeyError:return error_response(str(uuid.uuid4()),"RAW_NOT_FOUND","RAW를 찾을 수 없습니다.",404)
-
-
-@app.post("/api/jobs/timeline-count",status_code=202)
-def timeline_count(payload: dict=Body()):
-    count_kind=payload.get("count_kind","all")
-    if count_kind not in {"all","events","groups"}:return error_response(str(uuid.uuid4()),"INVALID_COUNT_KIND","Count 종류가 올바르지 않습니다.",400)
-    def task(progress):
-        progress("Timeline Count 계산 중")
-        return timeline_service.counts(str(payload.get("user","")),str(payload.get("keyword","")),set(payload.get("sources",[])),payload.get("groups",[]),bool(payload.get("include_totals",True)),count_kind)
-    return {"success":True,"data":job_manager.create("timeline-count",task)}
 
 
 @app.post("/api/jobs/export/timeline", status_code=202)
@@ -1131,18 +1081,12 @@ def start_timeline_export(payload: dict = Body()) -> dict:
 
 
 @app.get("/api/sensitive/{kind}")
-def list_sensitive(kind: str, category: str = "전체", keyword: str = "", sources: str = "DLP,Outbound Mail", offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=1000), recovery: bool=False) -> dict:
+def list_sensitive(kind: str, category: str = "전체", keyword: str = "", sources: str = "DLP,Outbound Mail", offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=1000)) -> dict:
     try:
-        data = sensitive_service.query(kind, category, keyword, {source.strip() for source in sources.split(",") if source.strip()}, offset, limit, allow_fallback=recovery)
+        data = sensitive_service.query(kind, category, keyword, {source.strip() for source in sources.split(",") if source.strip()}, offset, limit)
     except ValueError as exc:
         request_id = str(uuid.uuid4()); return error_response(request_id, "INVALID_SENSITIVE_QUERY", str(exc), 400)
     return {"success": True, "data": data}
-
-
-@app.get("/api/sensitive/{kind}/status")
-def sensitive_status(kind: str):
-    try:return {"success":True,"data":sensitive_service.readiness(kind)}
-    except ValueError as exc:return error_response(str(uuid.uuid4()),"INVALID_SENSITIVE_QUERY",str(exc),400)
 
 
 @app.exception_handler(SensitiveIndexUnavailable)
