@@ -29,6 +29,7 @@ from backend.services.email_security import EmailSecurityService
 from backend.services.transfers import TransferService
 from backend.services.timeline import TimelineService
 from backend.services.timeline_lock import TimelineUnavailable
+from backend.services.timeline_initialization import TimelineInitialization
 from backend.services.event_display_exceptions import EventDisplayExceptionService
 from backend.services.timeline_export import TimelineExportService
 from backend.services.sensitive import SensitiveService
@@ -74,6 +75,7 @@ detection_service = DetectionService(PROJECT_ROOT)
 email_security_service = EmailSecurityService(PROJECT_ROOT)
 transfer_service = TransferService(PROJECT_ROOT)
 timeline_service = TimelineService(PROJECT_ROOT)
+timeline_initialization = TimelineInitialization(timeline_service,job_manager)
 timeline_export_service = TimelineExportService(PROJECT_ROOT, timeline_service)
 sensitive_service = SensitiveService(PROJECT_ROOT)
 phase_started = time.perf_counter()
@@ -108,14 +110,18 @@ async def lifespan(_app: FastAPI):
     startup_log.info("Startup timing phase=fastapi_startup_started elapsed_ms=0.0")
     loop = asyncio.get_running_loop()
     previous_exception_handler = install_windows_disconnect_handler(loop)
+    initialization_handle=None
     try:
-        await asyncio.to_thread(timeline_service.initialize)
-        startup_log.info("Startup timing phase=timeline_store_ready elapsed_ms=%.1f",(time.perf_counter()-phase_started)*1000)
+        timeline_initialization.prepare()
+        startup_log.info("Startup timing phase=timeline_status_registered elapsed_ms=%.1f",(time.perf_counter()-phase_started)*1000)
         watchdog_manager.start()
         scheduler_service.start()
+        initialization_handle=loop.call_soon(timeline_initialization.start)
         startup_log.info("Startup timing phase=fastapi_startup_complete elapsed_ms=%.1f", (time.perf_counter()-phase_started)*1000)
         yield
     finally:
+        if initialization_handle is not None:initialization_handle.cancel()
+        timeline_initialization.close()
         watchdog_manager.stop.set()
         loop.set_exception_handler(previous_exception_handler)
 
@@ -204,6 +210,7 @@ def health() -> dict:
         "data": {
             "status": "ok",
             "service": "smu-local-web",
+            "timeline": timeline_initialization.snapshot(),
             "learnerDashboard": learner_store.dashboard_readiness(),
             "errorLog": str(WEB_ERROR_LOG),
         },
@@ -1060,6 +1067,16 @@ def get_transfer(kind: str, record_id: str, start: date, end: date) -> dict:
 @app.exception_handler(TimelineUnavailable)
 async def timeline_not_ready(_request: Request,exc: TimelineUnavailable):
     return error_response(str(uuid.uuid4()),"TIMELINE_NOT_READY",str(exc),503)
+
+
+@app.get("/api/timeline/status")
+def timeline_status():
+    return {"success":True,"data":timeline_initialization.snapshot()}
+
+
+@app.post("/api/jobs/timeline-initialize",status_code=202)
+def initialize_timeline():
+    return {"success":True,"data":timeline_initialization.start()}
 
 
 @app.get("/api/timeline")

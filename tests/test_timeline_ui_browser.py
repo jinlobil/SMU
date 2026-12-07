@@ -129,3 +129,23 @@ def test_exception_dialog_footer_stays_in_effective_viewport(width,height):
   assert modal.get_by_role('button',name='저장',exact=True).is_visible()
   assert modal.get_by_role('button',name='취소',exact=True).is_visible()
   if width==640 and height==360:page.screenshot(path='/tmp/smu-event-exception-fixed.png')
+
+
+def test_initialization_status_retry_and_ready_do_not_requery():
+ with timeline_browser() as (page,counts,pending,item):
+  state={'status':'MIGRATING','stage':'events','processed':1000,'total':2000,'message':'Timeline 인덱스를 준비 중입니다.','job_id':'init'}
+  calls=[]
+  page.route('**/api/timeline/status',lambda route:route.fulfill(json={'data':state}))
+  def retry(route):
+   calls.append(route.request.method);state.update(status='REINDEXING',stage='cache_scan',processed=0,total=None)
+   route.fulfill(status=202,json={'data':state})
+  page.route('**/api/jobs/timeline-initialize',retry)
+  page.reload();banner=page.locator('[role=status]').filter(has_text='Timeline 인덱스를 준비 중입니다.')
+  banner.wait_for();page.locator('.timeline-search input').first.fill('tester');assert '1,000 / 2,000건' in banner.inner_text()
+  assert page.get_by_role('button',name='조회',exact=True).is_disabled()
+  before=counts['list'];state.update(status='FAILED',message='Timeline 초기화 실패')
+  page.get_by_role('button',name='준비 다시 시도',exact=True).click()
+  assert calls==['POST']
+  state.update(status='READY',stage='complete',processed=2000,total=2000,message='Timeline 인덱스 준비 완료')
+  page.wait_for_function("!document.querySelector('.timeline-search button').disabled")
+  assert counts['list']==before
