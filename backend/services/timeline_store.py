@@ -40,6 +40,8 @@ class TimelineStore:
         self.exceptions=EventDisplayExceptionService(root)
         self.lock=writer_lock(self.path.with_suffix('.writer.lock'))
         self._raw_writers={}
+        self.initialization_status=None
+        self._progress=None;self._cancelled=None;self._progress_total=None
 
     def initialize_journals(self):
         """Only Store initialization may establish journal modes; readers never do."""
@@ -78,8 +80,12 @@ class TimelineStore:
                     self._raw_writers[id(db)]=raw
                 else:
                     db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
+                if write and self._cancelled is not None:
+                    db.set_progress_handler(lambda:int(self._cancelled.is_set()),10000)
+                    raw.set_progress_handler(lambda:int(self._cancelled.is_set()),10000)
                 yield db
                 if write:
+                    self.notify('commit')
                     # RAW is immutable and durable before publishing its ID in Search.
                     # A crash can leave unreferenced RAW, never a published missing RAW.
                     raw.commit();db.commit()
@@ -93,6 +99,7 @@ class TimelineStore:
                 if raw is not None:raw.close()
 
     def schema(self,db):
+        self.notify('schema')
         statements=[
             '''CREATE TABLE IF NOT EXISTS timeline_events(event_id TEXT PRIMARY KEY,group_id TEXT NOT NULL,time TEXT NOT NULL,source TEXT NOT NULL,user TEXT,user_id TEXT,dept TEXT,asset TEXT,event TEXT,direction TEXT,peer TEXT,summary TEXT,indicator TEXT,email TEXT,principal TEXT,source_file TEXT,original_user TEXT,original_dept TEXT,paths TEXT,visible INTEGER NOT NULL DEFAULT 1)''',
             'CREATE INDEX IF NOT EXISTS idx_timeline_group_time ON timeline_events(group_id,visible,time DESC,event_id DESC)',
@@ -126,8 +133,39 @@ class TimelineStore:
         paths += [self.root/'env/exceptions'/name for name in ('user_exceptions.json','department_exceptions.json')]
         return digest([(str(path),path.stat().st_mtime_ns,path.stat().st_size) if path.exists() else (str(path),0,0) for path in paths])
 
+    def probe(self):
+        """Startup may only inspect small readonly metadata, with a short busy bound."""
+        result={'ready':False,'current_version':None,'has_events':False,'reason':'missing_index'}
+        if not self.path.exists():return result
+        db=None
+        try:
+            db=sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.05)
+            db.execute('PRAGMA query_only=ON');db.execute('PRAGMA busy_timeout=50')
+            result['current_version']=db.execute('PRAGMA user_version').fetchone()[0]
+            result['has_events']=bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='timeline_events'").fetchone())
+            if result['current_version']!=VERSION:result['reason']='schema_version';return result
+            if not self.raw_path.exists():result['reason']='raw_missing';return result
+            if db.execute('PRAGMA journal_mode').fetchone()[0]!='wal':result['reason']='journal_setup';return result
+            raw=sqlite3.connect(self.raw_path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.05)
+            try:
+                if raw.execute('PRAGMA journal_mode').fetchone()[0]!='wal' or not raw.execute("SELECT 1 FROM sqlite_master WHERE name='timeline_raw'").fetchone():result['reason']='raw_setup';return result
+            finally:raw.close()
+            if self.meta(db,'identity_stamp')!=self.identity_stamp():result['reason']='identity_update';return result
+            if self.meta(db,'display_rule_version')!=str(self.exceptions.list()['version']):result['reason']='rule_update';return result
+            result.update(ready=True,reason='current')
+        except sqlite3.Error as exc:result.update(reason='probe_failed',exception_type=type(exc).__name__)
+        finally:
+            if db is not None:db.close()
+        return result
+
+    def notify(self,stage,processed=None,total=None,message=None,**details):
+        if self._cancelled is not None and self._cancelled.is_set():raise TimelineUnavailable('Timeline 초기화 중단')
+        if self._progress:self._progress({'stage':stage,'processed':processed,'total':total,'message':message or 'Timeline 인덱스 준비 중 · '+stage,**details})
+
     def ensure(self,check_rules=True):
         """Readiness check only. Search/detail/count/RAW must never initialize or migrate."""
+        if check_rules and self.initialization_status is not None and self.initialization_status()!='READY':
+            raise TimelineUnavailable('Timeline 인덱스를 준비 중이거나 준비에 실패했습니다. Timeline 상태를 확인하세요.')
         if not self.path.exists() or not self.raw_path.exists():
             raise TimelineUnavailable('Timeline 초기화가 필요합니다. Backend 시작/인덱스 초기화 상태를 확인하세요.')
         with self.connection() as db:
@@ -137,20 +175,28 @@ class TimelineStore:
                 raise TimelineUnavailable('이벤트 표시 예외를 인덱스에 반영 중입니다. 잠시 후 다시 조회하세요.')
         return 0.0
 
-    def initialize(self):
-        """Startup/Indexer lifecycle entry, serialized with every Timeline writer."""
+    def initialize(self,progress=None,cancelled=None):
+        """Called by the dedicated initialization job, never by startup/search/scheduler."""
         with self.lock:
-            existed=self.path.exists()
-            self.initialize_journals()
-            if not existed:
-                from backend.services.timeline import ALL_SOURCES
-                self.replace(self.owner.all_events(set(ALL_SOURCES)),full=True)
-            else:
-                with self.connection() as db:version=db.execute('PRAGMA user_version').fetchone()[0]
-                if version!=VERSION:
-                    log.info('timeline initialization stage=migration from_version=%s to_version=%s',version,VERSION)
+            self._progress=progress;self._cancelled=cancelled;self._progress_total=None
+            try:
+                self.notify('journals')
+                self.initialize_journals()
+                with self.connection() as db:
+                    version=db.execute('PRAGMA user_version').fetchone()[0]
+                    has_events=bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='timeline_events'").fetchone())
+                if not has_events:
+                    from backend.services.timeline import ALL_SOURCES
+                    self.notify('cache_scan')
+                    events=self.owner.all_events(set(ALL_SOURCES),progress=lambda message:self.notify('cache_scan',message=message)) if progress else self.owner.all_events(set(ALL_SOURCES))
+                    self.replace(events,full=True)
+                elif version!=VERSION:
+                    self.notify('migration',current_version=version,target_version=VERSION)
                     self.migrate()
-            self.synchronize_metadata()
+                self.notify('metadata')
+                self.synchronize_metadata()
+                self.notify('complete')
+            finally:self._progress=None;self._cancelled=None;self._progress_total=None
 
     def synchronize_metadata(self):
         self.ensure(check_rules=False)
@@ -171,10 +217,12 @@ class TimelineStore:
                     if not index['name'].startswith('sqlite_autoindex_'):db.execute('DROP INDEX "'+index['name'].replace('"','""')+'"')
             self.schema(db)
             for table in ('timeline_event_values','timeline_paths','timeline_identity_aliases'):db.execute('DELETE FROM '+table)
+            self.notify('fts')
             self.clear_search_values(db)
             count=0
             if exists:
                 old_count=db.execute('SELECT COUNT(*) FROM timeline_legacy_migration').fetchone()[0]
+                self._progress_total=old_count
                 columns={row[1] for row in db.execute('PRAGMA table_info(timeline_legacy_migration)')}
                 raw_map=self.owner.legacy_raw_map() if 'raw_json' not in columns and 'event_id' not in columns else {}
                 def events():
@@ -195,11 +243,11 @@ class TimelineStore:
                         else:event['raw']=raw_map.get(self.owner._event_key(event),{})
                         count+=1;yield event
                 self._insert(db,events(),full=True)
+                self.notify('validation',count,old_count)
                 if count!=old_count or db.execute('SELECT COUNT(*) FROM timeline_events').fetchone()[0]!=old_count:raise RuntimeError('Timeline migration row validation failed')
                 db.execute('DROP TABLE timeline_legacy_migration')
             else:self._insert(db,[],full=True)
             db.execute(f'PRAGMA user_version={VERSION}')
-            self.set_meta(db,'identity_stamp',self.identity_stamp())
 
     @staticmethod
     def clear_search_values(db):
@@ -234,7 +282,12 @@ class TimelineStore:
         db.executemany('INSERT OR IGNORE INTO timeline_event_values VALUES (?,?,?)',rows)
 
     def _insert(self,db,events,full=False):
+        self.notify('identity')
+        identity_stamp=self.identity_stamp()
         identities,aliases=self.owner._identities();self._identity_aliases(db,aliases);rules=self.exceptions.list();cache={};duplicates=Counter();dirty=set()
+        total=len(events) if hasattr(events,'__len__') else self._progress_total
+        self.notify('events',0,total,'Timeline 이벤트 / RAW / FTS 준비 중')
+        processed=0
         for original in events:
             base={key:str(original.get(key,'') or '') for key in (*FIELDS,'email','principal')}
             saved=original.get('identityBase',{})
@@ -255,13 +308,18 @@ class TimelineStore:
             self._links(db,identifier,{**event,'paths':paths},cache)
             db.executemany('INSERT OR IGNORE INTO timeline_paths VALUES (?,?)',[(identifier,path) for path in paths])
             dirty.add(group_id)
+            processed+=1
+            if processed%1000==0:self.notify('events',processed,total,'Timeline 이벤트 / RAW / FTS 준비 중')
+        self.notify('events',processed,total,'Timeline 이벤트 / RAW / FTS 준비 중')
         self.aggregate(db,dirty,full)
-        self.set_meta(db,'identity_stamp',self.identity_stamp());self.set_meta(db,'identity_catalog',json.dumps({key:{**entry,'aliases':sorted(aliases.get(identity_key(entry['user']),()))} for key,entry in identities.items()},ensure_ascii=False));self.set_meta(db,'display_rule_version',rules['version']);self.bump(db)
+        self.set_meta(db,'identity_stamp',identity_stamp);self.set_meta(db,'identity_catalog',json.dumps({key:{**entry,'aliases':sorted(aliases.get(identity_key(entry['user']),()))} for key,entry in identities.items()},ensure_ascii=False));self.set_meta(db,'display_rule_version',rules['version']);self.bump(db)
 
     def aggregate(self,db,dirty,full=False):
         if full:
+            self.notify('groups')
             db.execute('DELETE FROM timeline_groups');db.execute('DELETE FROM timeline_summary')
             db.execute('INSERT INTO timeline_groups SELECT group_id,substr(time,1,16),source,event,COUNT(*),MAX(time) FROM timeline_events WHERE visible=1 GROUP BY group_id')
+            self.notify('summaries')
             db.execute('INSERT INTO timeline_summary SELECT substr(bucket,1,10),source,SUM(count),COUNT(*) FROM timeline_groups GROUP BY substr(bucket,1,10),source')
             return
         for group in dirty:
@@ -279,7 +337,7 @@ class TimelineStore:
 
     def replace(self,events,*,full=False,source_file=None,start=None,end=None):
         with self.lock:
-            if not full:self.initialize()
+            if not full:self.ensure(check_rules=False)
             else:self.initialize_journals()
             with self.connection(True) as db:
                 db.execute('BEGIN IMMEDIATE')
@@ -304,6 +362,7 @@ class TimelineStore:
         return self.path
 
     def refresh_identities(self,stamp):
+        self.notify('identity_remap')
         self.owner.exception_service._cache_checked_at.clear()
         self.owner.endpoints.exception_service._cache_checked_at.clear()
         identities,aliases=self.owner._identities();changed_aliases={}
@@ -319,7 +378,7 @@ class TimelineStore:
             else:
                 wanted={row[0] for alias in changed_aliases for row in db.execute("SELECT l.event_id FROM timeline_values v JOIN timeline_event_values l ON l.value_id=v.value_id WHERE v.value=? AND l.kind='identity'",(alias,))}
                 ids=iter(wanted)
-            cache={};dirty=set()
+            cache={};dirty=set();processed=0
             for identifier in ids:
                 row=db.execute('SELECT * FROM timeline_events WHERE event_id=?',(identifier,)).fetchone()
                 event=self.public(row);event.update(user=row['original_user'],dept=row['original_dept'],email=row['email'],principal=row['principal'])
@@ -327,10 +386,14 @@ class TimelineStore:
                 db.execute('UPDATE timeline_events SET user=?,dept=? WHERE event_id=?',(event['user'],event['dept'],identifier))
                 db.execute('DELETE FROM timeline_event_values WHERE event_id=?',(identifier,))
                 self._links(db,identifier,{**event,'paths':json.loads(row['paths'])},cache);dirty.add(row['group_id'])
+                processed+=1
+                if processed%1000==0:self.notify('identity_remap',processed)
+            self.notify('identity_remap',processed)
             self._identity_aliases(db,aliases)
             self.set_meta(db,'identity_catalog',json.dumps(catalog,ensure_ascii=False));self.set_meta(db,'identity_stamp',stamp);self.bump(db)
 
     def apply_display_rules(self,changed=None):
+        self.notify('display_rules')
         rules=self.exceptions.list()
         with self.lock,self.connection(True) as db:
             if changed:
@@ -348,11 +411,14 @@ class TimelineStore:
                     else:ids.update(row[0] for row in db.execute("SELECT event_id FROM timeline_events WHERE source IN ('File','DLP')"))
             else:ids={row[0] for row in db.execute("SELECT event_id FROM timeline_events WHERE source IN ('File','DLP')")}
             dirty=set();affected=0
-            for identifier in ids:
+            self.notify('display_rules',0,len(ids))
+            for processed,identifier in enumerate(ids,1):
                 row=db.execute('SELECT source,paths,visible,group_id FROM timeline_events WHERE event_id=?',(identifier,)).fetchone()
                 visible=int(not self.exceptions.excluded(row['source'],json.loads(row['paths']),'timeline',rules['items']))
                 if visible!=row['visible']:
                     db.execute('UPDATE timeline_events SET visible=? WHERE event_id=?',(visible,identifier));dirty.add(row['group_id']);affected+=1
+                if processed%1000==0:self.notify('display_rules',processed,len(ids))
+            self.notify('display_rules',len(ids),len(ids))
             self.aggregate(db,dirty);self.set_meta(db,'display_rule_version',rules['version']);self.bump(db)
             return {'examined':len(ids),'changed':affected,'groups':len(dirty)}
 

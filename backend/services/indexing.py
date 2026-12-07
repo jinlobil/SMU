@@ -115,7 +115,7 @@ class IndexService:
         result = fetch_job.get("result") or {}
         current = self._source_snapshot()
         source_files = self._source_files_from_fetch_result(result)
-        self.timeline.store.initialize()
+        self.timeline.store.ensure(check_rules=False)
         self.timeline.store.synchronize_metadata()
         previous = self._load_manifest()
         # A Fetcher-first upgrade must clean legacy-derived indexes before
@@ -200,7 +200,7 @@ class IndexService:
         unchanged = len(current) - len(all_changed)
         progress(f"스마트 증분 · 원본 변경 {len(changed):,}개 / 삭제 {len(removed):,}개 / 유지 {unchanged:,}개")
         if metadata_changed or metadata_removed:
-            self.timeline.store.initialize()
+            self.timeline.store.ensure(check_rules=False)
             self.timeline.store.synchronize_metadata()
             progress(
                 "스마트 증분 · 기준정보/규칙 변경 "
