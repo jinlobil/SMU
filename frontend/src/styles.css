@@ -375,3 +375,11 @@ nav button.active { position:relative; overflow:hidden; animation:nav-neon 2.4s 
 @media(max-width:800px){.path-detail .path-match-matrix{grid-template-columns:1fr}.path-match-matrix>section{padding:0 0 8px;border-right:0;border-bottom:1px solid var(--border-soft)}.path-match-matrix>section:last-child{border-bottom:0}.path-detail-flow>span{margin-left:0}.path-service-results .path-card-toggle .path-card-identity p{white-space:normal}.path-sg-rows>div{grid-template-columns:minmax(0,1fr)}}
 .path-match-result{margin-top:6px;color:var(--text-secondary)}
 .path-progress li[data-status="NOT_REACHED"] .result-pill,.path-vertical-step[data-status="NOT_REACHED"] .result-pill{color:var(--text-muted)!important;background:var(--surface-secondary)!important}
+
+/* Exception dialogs reuse the SMU modal theme; only their scroll layout differs. */
+.exception-modal { display:flex; flex-direction:column; max-height:calc(100dvh - 2 * clamp(24px,8vh,80px)); min-height:0; overflow:hidden; box-sizing:border-box; }
+.exception-modal > header,.exception-modal > footer,.exception-modal > .integration-modal-message { flex:0 0 auto; }
+.exception-modal > .exception-form { flex:1 1 auto; min-height:0; overflow-y:auto; overscroll-behavior:contain; }
+.exception-modal > footer { flex-wrap:wrap; justify-content:flex-end; }
+.exception-modal > footer button { flex:0 0 auto; white-space:nowrap; }
+.exception-modal .exception-form .integration-check input { height:16px; flex:0 0 16px; }

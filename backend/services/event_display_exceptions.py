@@ -87,9 +87,7 @@ class EventDisplayExceptionService(ExceptionService):
         timeline=TimelineService(self.root)
         result={}
         if timeline.index_path.exists():
-            from backend.services.timeline_store import VERSION
-            with timeline.store.connection() as db:version=db.execute('PRAGMA user_version').fetchone()[0]
-            if version!=VERSION:timeline.ensure_index()
+            timeline.store.ensure(check_rules=False)
             result['timeline']=timeline.store.apply_display_rules(changed)
         result['sensitive']=SensitiveDisplayIndex(self.root).reconcile(changed)
         progress('이벤트 표시 예외 인덱스 반영 완료')

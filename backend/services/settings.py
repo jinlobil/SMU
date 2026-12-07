@@ -107,7 +107,7 @@ class SchedulerService:
     TARGETS = {"detections", "inbound", "dlp", "outbound", "endpoints", "organizations", "users", "aws", "learner", "firewall_configuration"}
     LEGACY_DETECTION_TARGETS = {"xdr", "firewall"}
 
-    def __init__(self, root: Path, refresh_service, index_service=None, *, firewall_configuration_refresh=None, firewall_configuration_info=None):
+    def __init__(self, root: Path, refresh_service, index_service=None, *, firewall_configuration_refresh=None, firewall_configuration_info=None, autostart=True):
         self.path = root / "runtime/scheduler.json"
         self.refresh = refresh_service
         self.firewall_configuration_refresh = firewall_configuration_refresh
@@ -129,7 +129,14 @@ class SchedulerService:
         self._load()
         if self.state["enabled"]:
             self._schedule_next()
-        threading.Thread(target=self._loop, daemon=True, name="smu-scheduler").start()
+        self._thread = None
+        if autostart:self.start()
+
+    def start(self):
+        with self.lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread=threading.Thread(target=self._loop,daemon=True,name="smu-scheduler")
+                self._thread.start()
 
     def _load(self):
         try:
