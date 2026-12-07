@@ -565,9 +565,7 @@ def test_integration(integration_id: str) -> dict:
 
 def save_display_exception(payload,item_id=""):
     service=EventDisplayExceptionService(PROJECT_ROOT)
-    with timeline_service.store.lock:
-        item,changed=service.save(payload,item_id)
-        service.reconcile(changed)
+    item,_changed=service.save(payload,item_id)
     return item
 
 
@@ -604,8 +602,7 @@ def update_exception(kind: str, item_id: str, payload: dict = Body()) -> dict:
 def delete_exception(kind: str, item_id: str) -> dict:
     try:
         if kind == "events":
-            with timeline_service.store.lock:
-                service=EventDisplayExceptionService(PROJECT_ROOT);changed=service.delete(item_id);service.reconcile(changed)
+            EventDisplayExceptionService(PROJECT_ROOT).delete(item_id)
         else:exception_service.delete(kind, item_id)
     except KeyError:
         return error_response(str(uuid.uuid4()), "EXCEPTION_NOT_FOUND", "예외 규칙을 찾을 수 없습니다.", 404)

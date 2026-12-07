@@ -87,8 +87,7 @@ def test_exception_is_the_only_deliberate_event_set_difference(data):
  expected=reference_ids(reference,aliases,'시험사용자','',ALL_SOURCES)
  rules=EventDisplayExceptionService(service.project_root);rule,changed=rules.save({'name':'noise','matching':'path_prefix','value':r'C:\Users\tester\noise'})
  try:
-  rules.reconcile(changed)
   actual,_,_=paged_ids(service,'시험사용자','',ALL_SOURCES);actual={ids[key] for key in actual}
   intended={n for n in expected if n%13==0 and reference.execute('SELECT source FROM events WHERE fixture_id=?',(n,)).fetchone()[0]=='File'}
   assert expected-actual==intended and actual-expected==set()
- finally:rules.delete(rule['id']);rules.reconcile(changed)
+ finally:rules.delete(rule['id'])

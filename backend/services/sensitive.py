@@ -11,6 +11,7 @@ from typing import Any
 from backend.services.endpoints import load_json_list, normalize_key
 from backend.services.transfers import TransferService
 from backend.services.content import ContentService
+from backend.services.event_display_exceptions import EventDisplayExceptionService,DisplayFilter
 
 
 FILE_CATEGORIES = {
@@ -101,6 +102,25 @@ class SensitiveService:
     def index_path(self) -> Path:
         return self.project_root / "cache" / "index" / "app_cache.db"
 
+    def _display_query(self,connection,kind,sources):
+        """Read existing candidates, filter, then choose the latest visible duplicate."""
+        table="sensitive_files_index" if kind=="files" else "sensitive_sites_index"
+        matcher=DisplayFilter(EventDisplayExceptionService(self.project_root).list(),'sensitive')
+        connection.create_function('display_record_excluded',2,lambda source,text:matcher.record_excluded(source,json.loads(text)),deterministic=True)
+        has_candidates=connection.execute("SELECT 1 FROM sqlite_master WHERE name='sensitive_display_records'").fetchone()
+        initialized=connection.execute("SELECT 1 FROM sqlite_master WHERE name='sensitive_display_metadata'").fetchone()
+        if initialized:initialized=connection.execute("SELECT 1 FROM sensitive_display_metadata WHERE key='initialized'").fetchone()
+        guard=" AND NOT display_record_excluded(source,record_json)" if kind=='files' and matcher else ''
+        current=" AND (source<>'Outbound Mail' OR instr('/'||lower(replace(COALESCE(source_file,''),char(92),'/')),'/cache/mailscreen/')=0)"
+        if has_candidates and initialized:
+            source_guard='' if sources is None else ' AND source IN ('+','.join('?' for _ in sources)+')' if sources else ' AND 0'
+            query=f"WITH visible_candidates AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY dedupe_key ORDER BY event_time DESC,record_id DESC) display_rank FROM sensitive_display_records WHERE table_name=?{source_guard}{current}{guard}), display_rows AS (SELECT dedupe_key,source,json_extract(record_json,'$.category') category,event_time,lower(record_json) search_text,record_json FROM visible_candidates WHERE display_rank=1) "
+            return query,'display_rows',[table,*sorted(sources or ())]
+        # Read legacy indexes as they are; never migrate or write during a query.
+        columns={row[1] for row in connection.execute('PRAGMA table_info('+table+')')}
+        if 'source_file' not in columns:current=current.replace('source_file',"COALESCE(json_extract(record_json,'$.sourceFile'),'')")
+        return f"WITH display_rows AS (SELECT * FROM {table} WHERE 1=1{current}{guard}) ",'display_rows',[]
+
     def _query_index(self, kind: str, category: str, keyword: str, sources: set[str], offset: int, limit: int) -> dict[str, Any] | None:
         if not self.index_path.exists():
             return None
@@ -128,20 +148,22 @@ class SensitiveService:
             count_params.pop(category_index)
         count_where = " AND ".join(count_clauses) if count_clauses else "1 = 1"
         try:
-            with sqlite3.connect(self.index_path) as connection:
+            with sqlite3.connect(self.index_path.resolve().as_uri()+'?mode=ro',uri=True) as connection:
+                connection.execute('PRAGMA query_only=ON')
                 table_exists = connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
                 ).fetchone()
                 if not table_exists:
                     return None
-                total = int(connection.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", params).fetchone()[0])
+                prefix,table,filter_params=self._display_query(connection,kind,sources)
+                total = int(connection.execute(prefix+f"SELECT COUNT(*) FROM {table} WHERE {where}", [*filter_params,*params]).fetchone()[0])
                 count_rows = connection.execute(
-                    f"SELECT category, COUNT(*) FROM {table} WHERE {count_where} GROUP BY category",
-                    count_params,
+                    prefix+f"SELECT category, COUNT(*) FROM {table} WHERE {count_where} GROUP BY category",
+                    [*filter_params,*count_params],
                 ).fetchall()
                 rows = connection.execute(
-                    f"SELECT dedupe_key, record_json FROM {table} WHERE {where} ORDER BY event_time DESC LIMIT ? OFFSET ?",
-                    [*params, limit, offset],
+                    prefix+f"SELECT dedupe_key, record_json FROM {table} WHERE {where} ORDER BY event_time DESC,dedupe_key LIMIT ? OFFSET ?",
+                    [*filter_params,*params, limit, offset],
                 ).fetchall()
         except sqlite3.Error:
             return None
@@ -197,11 +219,13 @@ class SensitiveService:
         # stored the public, prefixed ID.  Accept both during migration.
         keys = tuple(dict.fromkeys((record_id, stripped_key)))
         try:
-            with sqlite3.connect(self.index_path) as connection:
+            with sqlite3.connect(self.index_path.resolve().as_uri()+'?mode=ro',uri=True) as connection:
+                connection.execute('PRAGMA query_only=ON')
+                prefix,table,filter_params=self._display_query(connection,kind,None)
                 row = connection.execute(
-                    f"SELECT record_json FROM {table} WHERE dedupe_key IN ({','.join('?' for _ in keys)}) "
+                    prefix+f"SELECT record_json FROM {table} WHERE dedupe_key IN ({','.join('?' for _ in keys)}) "
                     "OR json_extract(record_json, '$.id') = ? LIMIT 1",
-                    (*keys, record_id),
+                    (*filter_params,*keys, record_id),
                 ).fetchone()
         except sqlite3.Error:
             return None
@@ -285,9 +309,7 @@ class SensitiveService:
 
     def file_records(self, sources: set[str], start: date | None = None, end: date | None = None, progress=None, retain_all=False) -> list[dict[str, Any]]:
         candidates=[]
-        from backend.services.event_display_exceptions import EventDisplayExceptionService,file_paths
-        display_rules=EventDisplayExceptionService(self.project_root)
-        rules=display_rules.list()["items"]
+        matcher=DisplayFilter(EventDisplayExceptionService(self.project_root).list(),"sensitive")
         latest: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         user_names = self._user_name_index()
         for source, kind in (("DLP", "dlp"), ("Outbound Mail", "outbound")):
@@ -314,7 +336,7 @@ class SensitiveService:
                     final = self.transfers.exception_service.finalize(principal=row.get("principal", ""), hostname=row.get("computer", ""), email=row.get("senderEmail", ""), user_name=user, department=row["dept"])
                     item = {"id": f"file-{record_id}-{hashlib.sha1(name.encode()).hexdigest()[:8]}", "source": source, "sourceFile": row.get("_sourceFile", ""), "name": name, "category": category, "keywords": hits, "user": final["user"], "dept": final["dept"], "time": row["time"] if kind == "dlp" else row["date"], "path": value, "event": row["event"] if kind == "dlp" else row["sendResult"], "raw": raw}
                     candidates.append(item)
-                    if not (retain_all or getattr(self,"retain_index_candidates",False)) and display_rules.excluded(source,file_paths(item),"sensitive",rules):continue
+                    if not (retain_all or getattr(self,"retain_index_candidates",False)) and matcher.record_excluded(source,item):continue
                     key = (normalized_identity(source), normalized_identity(name), normalized_identity(item["dept"]), normalized_identity(item["user"]))
                     if key not in latest or str(item["time"]) > str(latest[key]["time"]):
                         latest[key] = item
@@ -348,8 +370,6 @@ class SensitiveService:
         return list(latest.values())
 
     def query(self, kind: str, category: str, keyword: str, sources: set[str], offset: int, limit: int) -> dict[str, Any]:
-        from backend.services.sensitive_display_index import SensitiveDisplayIndex
-        SensitiveDisplayIndex(self.project_root).reconcile()
         indexed = self._query_index(kind, category, keyword, sources, offset, limit)
         if indexed is not None:
             return indexed

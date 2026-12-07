@@ -119,6 +119,7 @@ class TransferService:
             events = load_json_list(raw_path)
             groups = message_groups(events)
             for index, item in enumerate(items):
+                if 'direction' in item and str(item['direction']).strip().casefold()!='outbound':continue
                 key = item.get('_messageKey')
                 record_id = hashlib.sha256(f'outbound-sophos:{path.name}:{key}'.encode()).hexdigest()[:24] if key else self._id('outbound-sophos', path, index)
                 row = {field: str(item[field]) if item.get(field) is not None and item[field] != '' else 'None' for field in CANONICAL_FIELDS}

@@ -87,7 +87,7 @@ def test_display_exception_tab_reuses_modal_and_saves_explicit_rule():
   modal.get_by_label('File Path',exact=True).fill(r'C:\Users\tester\Documents\xwechat_files')
   modal.get_by_label('Matching',exact=True).select_option('path_prefix')
   modal.get_by_role('button',name='저장',exact=True).click()
-  page.get_by_text('관련 인덱스에 표시 예외를 반영했습니다. 원본 로그는 보존됩니다.').wait_for()
+  page.get_by_text('표시 예외 설정을 저장했습니다. 다음 조회부터 적용됩니다.').wait_for()
   assert saved[0]['source']=='DLP' and saved[0]['screens']==['timeline','sensitive']
 
 
