@@ -39,6 +39,7 @@ def cursor_decode(value):
 def traced_page(method):
     @wraps(method)
     def run(self,*args,**kwargs):
+        if not self.trace_sql:return method(self,*args,**kwargs)
         setup=[];self._sql_trace.statements=setup
         try:
             result=method(self,*args,**kwargs)
@@ -53,6 +54,7 @@ def traced_page(method):
 def traced_count(method):
     @wraps(method)
     def run(self,*args,**kwargs):
+        if not self.trace_sql:return method(self,*args,**kwargs)
         statements=[];self._sql_trace.statements=statements
         try:
             result=method(self,*args,**kwargs)
@@ -68,7 +70,7 @@ class TimelineStore:
         self.root=Path(root);self.path=self.root/'cache/index/timeline_index.db';self.raw_path=self.path.with_name('timeline_raw.db');self.owner=owner
         self.exceptions=EventDisplayExceptionService(root)
         self.lock=writer_lock(self.path.with_suffix('.writer.lock'))
-        self._raw_writers={};self._sql_trace=threading.local()
+        self._raw_writers={};self._sql_trace=threading.local();self.trace_sql=False
         self.initialization_status=None
         self._progress=None;self._cancelled=None;self._progress_total=None
 
@@ -516,7 +518,8 @@ class TimelineStore:
         started=time.perf_counter();log.info('[TimelineSearch] phase=request_start query_user=%s',json.dumps(user[:128],ensure_ascii=False))
         self.ensure();prepared=time.perf_counter();limit=min(100,max(1,limit))
         with self.connection() as db:
-            statements=[];db.set_trace_callback(statements.append)
+            statements=[]
+            if self.trace_sql:db.set_trace_callback(statements.append)
             matcher=self.display_filter(db);query_key=self.query_key(user,keyword,sources,matcher.version)
             identity_started=time.perf_counter()
             metadata=db.execute("SELECT value,(SELECT COUNT(*) FROM (SELECT ? AS alias UNION SELECT alias FROM timeline_identity_aliases WHERE name_key=?)),(SELECT COUNT(*) FROM timeline_identity_values i JOIN timeline_values v ON v.value_id=i.value_id WHERE v.value=?) FROM timeline_metadata WHERE key='revision'",(identity_key(user),identity_key(user),normalized(user))).fetchone()
@@ -560,8 +563,8 @@ class TimelineStore:
             bounds=db.execute('SELECT MIN(day),MAX(day) FROM timeline_summary').fetchone()
             next_cursor=cursor_encode({'query':query_key,'revision':revision,'last':[groups[-1]['bucket'],groups[-1]['source'],groups[-1]['event'],groups[-1]['group_id']]}) if has_more else None
         result={'groups':output,'pagination':{'limit':limit,'next_cursor':next_cursor,'totalEvents':None,'totalGroups':None},'bounds':list(bounds) if bounds and bounds[0] else None,'source':'sqlite-index','counts_pending':True}
-        result['metrics']={'strategy':strategy,'resolved_ids':resolved,'identity_ms':identity_ms,'search_prepare_ms':(prepared-started)*1000,'search_index_ms':group_ms,'group_fetch_ms':group_ms,'group_query_ms':group_ms,'preview_fetch_ms':preview_ms,'preview_query_ms':preview_ms,'group_serialize_ms':group_serialize_ms,'count_ms':0,'raw_fetch_ms':0,'serialize_ms':0,'returned_groups':len(output),'total_groups':len(output),'returned_preview_events':sum(len(g['preview_items']) for g in output),'query_count':sum(not statement.lstrip().startswith('--') for statement in statements),'cursor_fetch_count':int(bool(cursor))}
-        before=time.perf_counter();result['metrics']['payload_bytes']=len(json.dumps(result,ensure_ascii=False).encode());result['metrics']['serialize_ms']=(time.perf_counter()-before)*1000
+        result['metrics']={'strategy':strategy,'resolved_ids':resolved,'identity_ms':identity_ms,'search_prepare_ms':(prepared-started)*1000,'search_index_ms':group_ms,'group_fetch_ms':group_ms,'group_query_ms':group_ms,'preview_fetch_ms':preview_ms,'preview_query_ms':preview_ms,'group_serialize_ms':group_serialize_ms,'count_ms':0,'raw_fetch_ms':0,'serialize_ms':0,'returned_groups':len(output),'total_groups':len(output),'returned_preview_events':sum(len(g['preview_items']) for g in output),'query_count':sum(not statement.lstrip().startswith('--') for statement in statements) if self.trace_sql else None,'cursor_fetch_count':int(bool(cursor))}
+        # Response serialization is performed once by the HTTP layer.
         result['metrics']['first_response_ms']=result['metrics']['total_ms']=(time.perf_counter()-started)*1000
         result['metrics']['data_query_count']=result['metrics']['query_count']
         log.info('[TimelineSearch] phase=groups_ready metrics=%s',result['metrics']);return result
@@ -588,13 +591,18 @@ class TimelineStore:
             matcher=self.display_filter(db);ctes,group_where,group_params,where,params=self.group_predicate(user,keyword,sources,matcher)
             summary=not keyword.strip() and not matcher
             base=self.with_clause(ctes)
-            if include_totals and count_kind in {'all','events'}:
+            if include_totals and count_kind=='all':
+                before=time.perf_counter()
+                sql=f'SELECT COALESCE(SUM(g.count),0),COUNT(*) FROM timeline_groups g WHERE {group_where}' if summary else f'SELECT COUNT(*),COUNT(DISTINCT e.group_id) FROM timeline_events e WHERE {where}'
+                events,total_groups=db.execute(base+sql,[*self.cte_params(ctes),*(group_params if summary else params)]).fetchone()
+                event_ms=(time.perf_counter()-before)*1000
+            if include_totals and count_kind=='events':
                 before=time.perf_counter()
                 sql=f'SELECT COALESCE(SUM(g.count),0) FROM timeline_groups g WHERE {group_where}' if summary else f'SELECT COUNT(*) FROM timeline_events e WHERE {where}'
                 events=db.execute(base+sql,[*self.cte_params(ctes),*(group_params if summary else params)]).fetchone()[0]
                 event_ms=(time.perf_counter()-before)*1000
                 log.info('[TimelineSearch] phase=event_count_ready event_count_ms=%.3f',event_ms)
-            if include_totals and count_kind in {'all','groups'}:
+            if include_totals and count_kind=='groups':
                 before=time.perf_counter()
                 sql=f'SELECT COUNT(*) FROM timeline_groups g WHERE {group_where}' if summary else f'SELECT COUNT(DISTINCT e.group_id) FROM timeline_events e WHERE {where}'
                 total_groups=db.execute(base+sql,[*self.cte_params(ctes),*(group_params if summary else params)]).fetchone()[0]

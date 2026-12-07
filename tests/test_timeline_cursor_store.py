@@ -142,7 +142,7 @@ def test_initial_search_does_not_run_count_or_raw_queries(tmp_path,monkeypatch):
  monkeypatch.setattr(s.store,'raw',lambda *a:pytest.fail('RAW store in list'))
  result=s.search('test','',{'File'})
  assert result['counts_pending'] and result['metrics']['raw_fetch_ms']==0
- assert result['metrics']['query_count']<=5
+ assert result['metrics']['query_count'] is None  # production reads do not trace every SQLite statement
 
 
 def test_sensitive_sites_are_not_affected_by_file_display_exception(tmp_path):
