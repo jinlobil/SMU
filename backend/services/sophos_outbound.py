@@ -24,6 +24,9 @@ def message_groups(events):
     groups = OrderedDict()
     for index, event in enumerate(events):
         if not isinstance(event, dict): raise ValueError('Invalid Sophos Outbound event')
+        # Old Current caches omitted direction; the collector SQL already scoped them.
+        # Explicit non-outbound events must never enter Current mail consumers.
+        if 'direction' in event and str(event['direction']).strip().casefold()!='outbound':continue
         identifier = str(event.get('x_sophos_email_id') or '').strip()
         if identifier:
             key = 'sophos:' + identifier
@@ -77,7 +80,7 @@ def normalize_outbound(events):
             if math.isfinite(value) and value > 0: sizes.append(value)
         mime_ids = list(dict.fromkeys(str(row['mime_message_id']) for row in rows if row.get('mime_message_id')))
         output.append({'date': selected.astimezone(KST).strftime('%Y-%m-%d %H:%M:%S'),
-            'mailProcess': 'DELIVERY_ATTEMPT' if deliveries else ordered[-1].get('event_type'),
+            'direction': 'OUTBOUND', 'mailProcess': 'DELIVERY_ATTEMPT' if deliveries else ordered[-1].get('event_type'),
             'sendResult': result, 'subject': first('subject'), 'senderEmail': sender, 'senderName': None, 'dept': None,
             'receiver': ', '.join(receivers) or None, 'size': f'{max(sizes):g} KB' if sizes else None,
             'policy': '; '.join(policies) or None, 'attachment': None,

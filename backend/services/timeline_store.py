@@ -9,7 +9,7 @@ from collections import Counter
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from backend.services.event_display_exceptions import EventDisplayExceptionService, file_paths
+from backend.services.event_display_exceptions import EventDisplayExceptionService, DisplayFilter, file_paths
 from backend.services.endpoints import normalize_key as identity_key
 from backend.services.timeline_lock import TimelineUnavailable, writer_lock
 
@@ -151,7 +151,6 @@ class TimelineStore:
                 if raw.execute('PRAGMA journal_mode').fetchone()[0]!='wal' or not raw.execute("SELECT 1 FROM sqlite_master WHERE name='timeline_raw'").fetchone():result['reason']='raw_setup';return result
             finally:raw.close()
             if self.meta(db,'identity_stamp')!=self.identity_stamp():result['reason']='identity_update';return result
-            if self.meta(db,'display_rule_version')!=str(self.exceptions.list()['version']):result['reason']='rule_update';return result
             result.update(ready=True,reason='current')
         except sqlite3.Error as exc:result.update(reason='probe_failed',exception_type=type(exc).__name__)
         finally:
@@ -171,8 +170,6 @@ class TimelineStore:
         with self.connection() as db:
             if db.execute('PRAGMA user_version').fetchone()[0]!=VERSION:
                 raise TimelineUnavailable('Timeline Schema 초기화가 필요합니다. Backend를 다시 시작하세요.')
-            if check_rules and self.meta(db,'display_rule_version')!=str(self.exceptions.list()['version']):
-                raise TimelineUnavailable('이벤트 표시 예외를 인덱스에 반영 중입니다. 잠시 후 다시 조회하세요.')
         return 0.0
 
     def initialize(self,progress=None,cancelled=None):
@@ -202,9 +199,8 @@ class TimelineStore:
         self.ensure(check_rules=False)
         stamp=self.identity_stamp()
         with self.connection() as db:
-            old=self.meta(db,'identity_stamp');rule_version=self.meta(db,'display_rule_version')
+            old=self.meta(db,'identity_stamp')
         if old!=stamp:self.refresh_identities(stamp)
-        if rule_version!=str(self.exceptions.list()['version']):self.apply_display_rules()
 
     def migrate(self):
         with self.lock,self.connection(True) as db:
@@ -284,7 +280,7 @@ class TimelineStore:
     def _insert(self,db,events,full=False):
         self.notify('identity')
         identity_stamp=self.identity_stamp()
-        identities,aliases=self.owner._identities();self._identity_aliases(db,aliases);rules=self.exceptions.list();cache={};duplicates=Counter();dirty=set()
+        identities,aliases=self.owner._identities();self._identity_aliases(db,aliases);cache={};duplicates=Counter();dirty=set()
         total=len(events) if hasattr(events,'__len__') else self._progress_total
         self.notify('events',0,total,'Timeline 이벤트 / RAW / FTS 준비 중')
         processed=0
@@ -301,7 +297,7 @@ class TimelineStore:
             identifier=original.get('_migration_event_id') or digest([key,number]);group_id=digest([event['time'][:16],event['source'],event['event']])
             old=None if full else db.execute('SELECT group_id FROM timeline_events WHERE event_id=?',(identifier,)).fetchone()
             if old:dirty.add(old[0]);db.execute('DELETE FROM timeline_event_values WHERE event_id=?',(identifier,));db.execute('DELETE FROM timeline_paths WHERE event_id=?',(identifier,))
-            visible=not self.exceptions.excluded(event['source'],paths,'timeline',rules['items'])
+            visible=1
             values=(identifier,group_id,*[event.get(key,'') for key in FIELDS],event.get('email',''),event.get('principal',''),source_file,base['user'],base['dept'],json.dumps(paths,ensure_ascii=False),int(visible))
             db.execute('INSERT OR REPLACE INTO timeline_events VALUES ('+','.join('?' for _ in values)+')',values)
             self._raw_writers[id(db)].execute('INSERT OR IGNORE INTO timeline_raw VALUES (?,?)',(identifier,json.dumps(original.get('raw',{}),ensure_ascii=False)))
@@ -312,20 +308,21 @@ class TimelineStore:
             if processed%1000==0:self.notify('events',processed,total,'Timeline 이벤트 / RAW / FTS 준비 중')
         self.notify('events',processed,total,'Timeline 이벤트 / RAW / FTS 준비 중')
         self.aggregate(db,dirty,full)
-        self.set_meta(db,'identity_stamp',identity_stamp);self.set_meta(db,'identity_catalog',json.dumps({key:{**entry,'aliases':sorted(aliases.get(identity_key(entry['user']),()))} for key,entry in identities.items()},ensure_ascii=False));self.set_meta(db,'display_rule_version',rules['version']);self.bump(db)
+        self.set_meta(db,'identity_stamp',identity_stamp);self.set_meta(db,'identity_catalog',json.dumps({key:{**entry,'aliases':sorted(aliases.get(identity_key(entry['user']),()))} for key,entry in identities.items()},ensure_ascii=False));self.bump(db)
 
     def aggregate(self,db,dirty,full=False):
         if full:
             self.notify('groups')
             db.execute('DELETE FROM timeline_groups');db.execute('DELETE FROM timeline_summary')
-            db.execute('INSERT INTO timeline_groups SELECT group_id,substr(time,1,16),source,event,COUNT(*),MAX(time) FROM timeline_events WHERE visible=1 GROUP BY group_id')
+            db.execute('INSERT INTO timeline_groups SELECT group_id,substr(time,1,16),source,event,COUNT(*),MAX(time) FROM timeline_events GROUP BY group_id')
+            self.set_meta(db,'display_filter_storage','query')
             self.notify('summaries')
             db.execute('INSERT INTO timeline_summary SELECT substr(bucket,1,10),source,SUM(count),COUNT(*) FROM timeline_groups GROUP BY substr(bucket,1,10),source')
             return
         for group in dirty:
             old=db.execute('SELECT * FROM timeline_groups WHERE group_id=?',(group,)).fetchone()
             db.execute('DELETE FROM timeline_groups WHERE group_id=?',(group,))
-            db.execute('INSERT INTO timeline_groups SELECT group_id,substr(time,1,16),source,event,COUNT(*),MAX(time) FROM timeline_events INDEXED BY idx_timeline_group_time WHERE group_id=? AND visible=1 GROUP BY group_id',(group,))
+            db.execute('INSERT INTO timeline_groups SELECT group_id,substr(time,1,16),source,event,COUNT(*),MAX(time) FROM timeline_events INDEXED BY idx_timeline_group_time WHERE group_id=? GROUP BY group_id',(group,))
             new=db.execute('SELECT * FROM timeline_groups WHERE group_id=?',(group,)).fetchone()
             if old:
                 db.execute('UPDATE timeline_summary SET event_count=event_count-?,group_count=group_count-1 WHERE day=? AND source=?',(old['count'],old['bucket'][:10],old['source']))
@@ -392,38 +389,10 @@ class TimelineStore:
             self._identity_aliases(db,aliases)
             self.set_meta(db,'identity_catalog',json.dumps(catalog,ensure_ascii=False));self.set_meta(db,'identity_stamp',stamp);self.bump(db)
 
-    def apply_display_rules(self,changed=None):
-        self.notify('display_rules')
-        rules=self.exceptions.list()
-        with self.lock,self.connection(True) as db:
-            if changed:
-                ids=set()
-                for rule in changed:
-                    from backend.services.event_display_exceptions import normalize_path
-                    value=normalize_path(rule['value']);prefix=value
-                    if rule['matching']=='wildcard':prefix=value[:min([i for i,c in enumerate(value) if c in '*?['] or [len(value)])]
-                    if rule['matching'] in {'exact','path_prefix','wildcard'} and prefix:
-                        clause='p.path=?' if rule['matching']=='exact' else 'p.path>=? AND p.path<?'
-                        params=(prefix,) if rule['matching']=='exact' else (prefix,prefix+'\U0010ffff')
-                        ids.update(row[0] for row in db.execute('SELECT p.event_id FROM timeline_paths p JOIN timeline_events e ON e.event_id=p.event_id WHERE e.source IN (\'File\',\'DLP\') AND '+clause,params))
-                    elif rule['matching']=='contains' and value:
-                        ids.update(row[0] for row in db.execute("SELECT DISTINCT l.event_id FROM timeline_value_fts f JOIN timeline_event_values l ON l.value_id=f.rowid JOIN timeline_events e ON e.event_id=l.event_id WHERE timeline_value_fts MATCH ? AND l.kind='path' AND e.source IN ('File','DLP')",('"'+encoded(value)+'"',)))
-                    else:ids.update(row[0] for row in db.execute("SELECT event_id FROM timeline_events WHERE source IN ('File','DLP')"))
-            else:ids={row[0] for row in db.execute("SELECT event_id FROM timeline_events WHERE source IN ('File','DLP')")}
-            dirty=set();affected=0
-            self.notify('display_rules',0,len(ids))
-            for processed,identifier in enumerate(ids,1):
-                row=db.execute('SELECT source,paths,visible,group_id FROM timeline_events WHERE event_id=?',(identifier,)).fetchone()
-                visible=int(not self.exceptions.excluded(row['source'],json.loads(row['paths']),'timeline',rules['items']))
-                if visible!=row['visible']:
-                    db.execute('UPDATE timeline_events SET visible=? WHERE event_id=?',(visible,identifier));dirty.add(row['group_id']);affected+=1
-                if processed%1000==0:self.notify('display_rules',processed,len(ids))
-            self.notify('display_rules',len(ids),len(ids))
-            self.aggregate(db,dirty);self.set_meta(db,'display_rule_version',rules['version']);self.bump(db)
-            return {'examined':len(ids),'changed':affected,'groups':len(dirty)}
-
-    def predicate(self,user,keyword,sources,alias='e'):
-        clauses=[alias+'.visible=1'];params=[];ctes=[]
+    def predicate(self,user,keyword,sources,alias='e',display_filter=None):
+        clauses=[f"({alias}.source<>'Outbound Mail' OR instr('/'||lower(replace(COALESCE({alias}.source_file,''),char(92),'/')),'/cache/mailscreen/')=0)"];params=[];ctes=[]
+        if display_filter:
+            clauses.append(f"({alias}.source NOT IN ('DLP','File','Outbound Mail') OR NOT EXISTS (SELECT 1 FROM timeline_paths p INDEXED BY idx_timeline_paths_event WHERE p.event_id={alias}.event_id AND display_path_excluded(p.path,{alias}.source)))")
         if sources is not None:
             clauses.append(alias+'.source IN ('+','.join('?' for _ in sources)+')' if sources else '0')
             params.extend(sorted(sources))
@@ -454,13 +423,19 @@ class TimelineStore:
     def public(row):
         return {**{key:str(row['user_id' if key=='userId' else key] or '') for key in FIELDS},'event_id':row['event_id']}
 
-    def query_key(self,user,keyword,sources):return digest([normalized(user),normalized(keyword),sorted(sources) if sources is not None else None])
+    def query_key(self,user,keyword,sources,rule_version=None):return digest([normalized(user),normalized(keyword),sorted(sources) if sources is not None else None,rule_version])
+
+    def display_filter(self,db):
+        matcher=DisplayFilter(self.exceptions.list(),'timeline')
+        db.create_function('display_path_excluded',2,matcher.matches_path,deterministic=True)
+        return matcher
 
     def page(self,user,keyword,sources,cursor=None,limit=100):
-        started=time.perf_counter();identity_ms=self.ensure();prepared=time.perf_counter();query_key=self.query_key(user,keyword,sources);limit=min(100,max(1,limit))
+        started=time.perf_counter();identity_ms=self.ensure();prepared=time.perf_counter();limit=min(100,max(1,limit))
         with self.connection() as db:
-            statements=[];db.set_trace_callback(statements.append);revision=self.meta(db,'revision')
-            ctes,where,params=self.predicate(user,keyword,sources)
+            matcher=self.display_filter(db);query_key=self.query_key(user,keyword,sources,matcher.version)
+            statements=[];db.set_trace_callback(statements.append);metadata=dict(db.execute("SELECT key,value FROM timeline_metadata WHERE key IN ('revision','display_filter_storage')"));revision=metadata['revision'];complete_catalog=metadata.get('display_filter_storage')=='query'
+            ctes,where,params=self.predicate(user,keyword,sources,display_filter=matcher)
             candidate_guard=''
             if user.strip():
                 # Reverse identity links narrow candidate groups before ordered group pagination.
@@ -475,8 +450,14 @@ class TimelineStore:
                 if len(token['last'])!=4:raise ValueError('Group Cursor 형식이 올바르지 않습니다.')
                 bucket,source,event,gid=token['last']
                 seek=' AND (g.bucket<? OR (g.bucket=? AND (g.source,g.event,g.group_id)>(?,?,?)))';seek_params=[bucket,bucket,source,event,gid]
+            catalog='timeline_groups'
+            if not complete_catalog:
+                # Legacy catalogs omitted groups whose persisted visible flag was zero.
+                # Recover them in the read query, without restoring or rewriting the Index.
+                ctes.append(('display_groups',f'SELECT e.group_id,substr(e.time,1,16) bucket,e.source,e.event,NULL count FROM timeline_events e WHERE {where} GROUP BY e.group_id',list(params)))
+                catalog='display_groups'
             membership=candidate_guard or f'EXISTS(SELECT 1 FROM timeline_events e INDEXED BY idx_timeline_group_time WHERE e.group_id=g.group_id AND {where} LIMIT 1)'
-            sql=self.with_clause(ctes)+f'SELECT g.* FROM timeline_groups g WHERE {membership}{seek} ORDER BY g.bucket DESC,g.source,g.event,g.group_id LIMIT ?'
+            sql=self.with_clause(ctes)+f'SELECT g.* FROM {catalog} g WHERE {membership}{seek} ORDER BY g.bucket DESC,g.source,g.event,g.group_id LIMIT ?'
             groups=db.execute(sql,(*self.cte_params(ctes),*([] if candidate_guard else params),*seek_params,limit+1)).fetchall();fetched=time.perf_counter();has_more=len(groups)>limit;groups=groups[:limit]
             output=[]
             # One SQL statement, 100 bounded index seeks; never rank/load all members of a Group.
@@ -491,7 +472,7 @@ class TimelineStore:
                 for group in groups:
                     rows=by_group.get(group['group_id'],[]);items=[self.public(row) for row in rows[:5]]
                     next_cursor=cursor_encode({'query':query_key,'revision':revision,'group':group['group_id'],'last':[rows[4]['time'],rows[4]['event_id']]}) if len(rows)>5 else None
-                    output.append({'group_id':group['group_id'],'bucket':group['bucket'],'source':group['source'],'event':group['event'],'count':group['count'] if not user.strip() and not keyword.strip() else None,'total_count':group['count'],'preview_items':items,'event_cursor':next_cursor})
+                    output.append({'group_id':group['group_id'],'bucket':group['bucket'],'source':group['source'],'event':group['event'],'count':group['count'] if group['source']!='Outbound Mail' and complete_catalog and not matcher and not user.strip() and not keyword.strip() else None,'total_count':group['count'] if group['source']!='Outbound Mail' and complete_catalog and not matcher else None,'preview_items':items,'event_cursor':next_cursor})
             bounds=db.execute('SELECT MIN(day),MAX(day) FROM timeline_summary').fetchone()
             next_cursor=cursor_encode({'query':query_key,'revision':revision,'last':[groups[-1]['bucket'],groups[-1]['source'],groups[-1]['event'],groups[-1]['group_id']]}) if has_more else None
             ready=time.perf_counter()
@@ -501,9 +482,10 @@ class TimelineStore:
         log.debug('timeline page metrics=%s',result['metrics']);return result
 
     def group_page(self,group,user,keyword,sources,cursor=None):
-        self.ensure();key=self.query_key(user,keyword,sources)
+        self.ensure()
         with self.connection() as db:
-            revision=self.meta(db,'revision');ctes,where,params=self.predicate(user,keyword,sources);seek='';seek_params=[]
+            matcher=self.display_filter(db);key=self.query_key(user,keyword,sources,matcher.version)
+            revision=self.meta(db,'revision');ctes,where,params=self.predicate(user,keyword,sources,display_filter=matcher);seek='';seek_params=[]
             if cursor:
                 token=cursor_decode(cursor)
                 if token.get('query')!=key or token.get('revision')!=revision or token.get('group')!=group:raise ValueError('Group Cursor가 검색 조건/Index와 일치하지 않습니다.')
@@ -517,16 +499,17 @@ class TimelineStore:
     def counts(self,user,keyword,sources,groups=(),include_totals=True):
         started=time.perf_counter();self.ensure()
         with self.connection() as db:
+            matcher=self.display_filter(db)
             if not include_totals:events=total_groups=None
-            elif not user.strip() and not keyword.strip():
+            elif not matcher and sources is not None and 'Outbound Mail' not in sources and self.meta(db,'display_filter_storage')=='query' and not user.strip() and not keyword.strip():
                 clause=' WHERE source IN ('+','.join('?' for _ in sources)+')' if sources else ' WHERE 0'
                 row=db.execute('SELECT COALESCE(SUM(event_count),0),COALESCE(SUM(group_count),0) FROM timeline_summary'+clause,tuple(sorted(sources))).fetchone();events,total_groups=row
             else:
-                ctes,where,params=self.predicate(user,keyword,sources)
+                ctes,where,params=self.predicate(user,keyword,sources,display_filter=matcher)
                 events,total_groups=db.execute(self.with_clause(ctes)+f'SELECT COUNT(*),COUNT(DISTINCT e.group_id) FROM timeline_events e WHERE {where}',[*self.cte_params(ctes),*params]).fetchone()
             group_counts={}
             if groups:
-                ctes,where,params=self.predicate(user,keyword,sources);ids=list(groups)[:100]
+                ctes,where,params=self.predicate(user,keyword,sources,display_filter=matcher);ids=list(groups)[:100]
                 group_counts={row[0]:row[1] for row in db.execute(self.with_clause(ctes)+f'SELECT e.group_id,COUNT(*) FROM timeline_events e INDEXED BY idx_timeline_group_time WHERE e.group_id IN ({",".join("?" for _ in ids)}) AND {where} GROUP BY e.group_id',[*self.cte_params(ctes),*ids,*params])}
         elapsed=(time.perf_counter()-started)*1000;log.debug('timeline count count_ms=%.3f',elapsed)
         return {'totalEvents':events,'totalGroups':total_groups,'groupCounts':group_counts,'count_ms':elapsed}
@@ -546,7 +529,8 @@ class TimelineStore:
             # retains immutable older versions, so every published ID remains readable.
             db.execute("SELECT value FROM timeline_metadata WHERE key='revision'").fetchone()
             db.execute('ATTACH DATABASE ? AS raw_store',(self.raw_path.resolve().as_uri()+'?mode=ro',))
-            ctes,where,params=self.predicate(user,keyword,sources)
+            matcher=self.display_filter(db)
+            ctes,where,params=self.predicate(user,keyword,sources,display_filter=matcher)
             query=self.with_clause(ctes)+f'SELECT e.*,r.raw_json FROM timeline_events e LEFT JOIN raw_store.timeline_raw r ON r.event_id=e.event_id WHERE {where} ORDER BY e.time DESC,e.event_id DESC'
             for row in db.execute(query,[*self.cte_params(ctes),*params]):
                 yield {**self.public(row),'raw':json.loads(row['raw_json']) if row['raw_json'] else {}}

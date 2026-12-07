@@ -4,7 +4,7 @@ import pytest
 from backend.services.timeline import TimelineService
 from backend.services.event_display_exceptions import EventDisplayExceptionService,normalize_path
 from backend.services.indexing import IndexService
-from backend.services.sensitive_display_index import SensitiveDisplayIndex
+from backend.services.sensitive import SensitiveService
 
 
 def event(n=0,**extra):
@@ -67,12 +67,12 @@ def test_legacy_migration_once_and_rollback(tmp_path,monkeypatch):
 def test_exception_lifecycle_preserves_raw_and_counts(tmp_path,matching,value):
  s=TimelineService(tmp_path);s.store.replace([event()],full=True);rules=EventDisplayExceptionService(tmp_path)
  payload=dict(name='diagnostic',matching=matching,value=value,screens=['timeline','sensitive'])
- item,changed=rules.save(payload);rules.reconcile(changed)
+ item,changed=rules.save(payload)
  assert s.counts('test','',{'File'})['totalEvents']==0
  assert not s.search('','mal',{'File'})['groups']
- rules.save({**item,'enabled':False},item['id']);rules.reconcile()
+ rules.save({**item,'enabled':False},item['id'])
  assert s.counts('test','',{'File'})['totalEvents']==1
- rules.delete(item['id']);rules.reconcile()
+ rules.delete(item['id'])
  assert len(s.search_all('test','',{'File'}))==1
 
 
@@ -87,10 +87,10 @@ def test_sensitive_exception_reversible_and_older_visible_alternate(tmp_path):
  records=[dict(id='a',source='DLP',category='contract',name='same.pdf',user='user',dept='IT',time='2026-12-01',path=r'C:\safe\same.pdf',raw={}),dict(id='b',source='DLP',category='contract',name='same.pdf',user='user',dept='IT',time='2026-12-02',path=r'C:\noise\same.pdf',raw={})]
  index._build_sensitive(records,[])
  rules=EventDisplayExceptionService(tmp_path);rule,changed=rules.save(dict(name='noise',value=r'C:\noise',matching='path_prefix'))
- SensitiveDisplayIndex(tmp_path).reconcile(changed)
+ assert SensitiveService(tmp_path).query('files','','',{'DLP'},0,100)['items'][0]['id']=='file-a'
  with sqlite3.connect(index.directory/'app_cache.db') as db:
-  assert json.loads(db.execute('select record_json from sensitive_files_index').fetchone()[0])['id']=='a'
- rules.delete(rule['id']);SensitiveDisplayIndex(tmp_path).reconcile(changed)
+  assert json.loads(db.execute('select record_json from sensitive_files_index').fetchone()[0])['id']=='b'
+ rules.delete(rule['id'])
  with sqlite3.connect(index.directory/'app_cache.db') as db:
   assert json.loads(db.execute('select record_json from sensitive_files_index').fetchone()[0])['id']=='b'
 
@@ -131,9 +131,9 @@ def test_identity_changes_reapply_indexed_aliases_without_source_scan(tmp_path,m
 def test_sensitive_rule_does_not_touch_unrelated_source(tmp_path):
  index=IndexService(tmp_path);records=[dict(id='dlp',source='DLP',category='contract',name='same.pdf',user='user',dept='IT',time='2026-12-01',path=r'C:\noise\same.pdf',raw={}),dict(id='mail',source='Outbound Mail',category='contract',name='same.pdf',user='user',dept='IT',time='2026-12-01',path=r'C:\noise\same.pdf',raw={})]
  index._build_sensitive(records,[]);rules=EventDisplayExceptionService(tmp_path);_,changed=rules.save(dict(name='noise',value=r'C:\noise',matching='path_prefix'))
- SensitiveDisplayIndex(tmp_path).reconcile(changed)
  with sqlite3.connect(index.directory/'app_cache.db') as db:
-  assert db.execute('SELECT source FROM sensitive_files_index').fetchall()==[('Outbound Mail',)]
+  assert len(db.execute('SELECT source FROM sensitive_files_index').fetchall())==2
+ assert [r['source'] for r in SensitiveService(tmp_path).query('files','','',{'DLP','Outbound Mail'},0,100)['items']]==['Outbound Mail']
 
 
 def test_initial_search_does_not_run_count_or_raw_queries(tmp_path,monkeypatch):
@@ -150,7 +150,6 @@ def test_sensitive_sites_are_not_affected_by_file_display_exception(tmp_path):
  record=dict(id='site',source='DLP',category='contract',site='example.test',user='user',dept='IT',time='2026-12-01',path=r'C:\noise\same.pdf',raw={})
  index._build_sensitive([], [record])
  rules=EventDisplayExceptionService(tmp_path);_,changed=rules.save(dict(name='noise',value=r'C:\noise',matching='path_prefix'))
- SensitiveDisplayIndex(tmp_path).reconcile(changed)
  with sqlite3.connect(index.directory/'app_cache.db') as db:assert db.execute('SELECT count(*) FROM sensitive_sites_index').fetchone()[0]==1
 
 

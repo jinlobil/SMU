@@ -308,3 +308,18 @@ def test_current_normalized_message_drives_dashboard_export_and_learner(tmp_path
         assert archive.testzip() is None
         xml = archive.read('xl/worksheets/sheet1.xml').decode()
         assert 'Partial Failed' in xml and 'sender@example.test' in xml and 'fixture subject' in xml
+
+
+@pytest.mark.parametrize('direction',['OUTBOUND','outbound','Outbound',' outbound '])
+def test_explicit_direction_is_normalized_and_inbound_cannot_enter_current(direction):
+    rows=normalize_outbound([event('out',direction=direction),event('in',direction='INBOUND')])
+    assert len(rows)==1 and rows[0]['x_sophos_email_id']=='out'
+    assert rows[0]['direction']=='OUTBOUND' and rows[0]['attachment'] is None
+
+
+def test_transfer_excludes_explicit_inbound_current_cache(tmp_path):
+    path=tmp_path/'cache/sophos_outbound/2026-11-16.json';path.parent.mkdir(parents=True)
+    row=normalize_outbound([event('out')])[0]
+    path.write_text(json.dumps([row,{**row,'_messageKey':'in','direction':'INBOUND'}]))
+    records,_=TransferService(tmp_path)._collect_outbound(DAY,DAY)
+    assert len(records)==1 and records[0][1]['x_sophos_email_id']=='out'
