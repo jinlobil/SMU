@@ -169,17 +169,25 @@ class TimelineService:
                 raw_column = "raw_json" if "raw_json" in columns else "'{}'"
                 bound_row = connection.execute("SELECT MIN(substr(time,1,10)), MAX(substr(time,1,10)) FROM timeline_events WHERE time <> ''").fetchone()
                 index_bounds = (date.fromisoformat(str(bound_row[0])), date.fromisoformat(str(bound_row[1]))) if bound_row and bound_row[0] and bound_row[1] else None
-                total_events = int(connection.execute(f"SELECT COUNT(*) FROM timeline_events WHERE {where}", params).fetchone()[0])
-                total_groups = int(connection.execute(
-                    f"SELECT COUNT(*) FROM (SELECT 1 FROM timeline_events WHERE {where} GROUP BY substr(time,1,16), source, event)", params,
-                ).fetchone()[0])
-                group_rows = connection.execute(
-                    f"""SELECT substr(time,1,16) AS bucket, source, event, COUNT(*) AS count
-                    FROM timeline_events WHERE {where}
-                    GROUP BY bucket, source, event
-                    ORDER BY bucket DESC, source ASC, event ASC LIMIT ? OFFSET ?""",
-                    (*params, limit, offset),
+                grouped_rows = connection.execute(
+                    f"""WITH grouped AS (
+                        SELECT substr(time,1,16) AS bucket,source,event,COUNT(*) AS count
+                        FROM timeline_events WHERE {where}
+                        GROUP BY substr(time,1,16),source,event
+                    ), totals AS (
+                        SELECT COALESCE(SUM(count),0) AS total_events,COUNT(*) AS total_groups FROM grouped
+                    ), paged AS (
+                        SELECT bucket,source,event,count FROM grouped
+                        ORDER BY bucket DESC,source ASC,event ASC LIMIT ? OFFSET ?
+                    )
+                    SELECT p.bucket,p.source,p.event,p.count,t.total_events,t.total_groups
+                    FROM totals t LEFT JOIN paged p ON 1=1
+                    ORDER BY p.bucket DESC,p.source ASC,p.event ASC""",
+                    (*params,limit,offset),
                 ).fetchall()
+                total_events = int(grouped_rows[0]['total_events'])
+                total_groups = int(grouped_rows[0]['total_groups'])
+                group_rows = [row for row in grouped_rows if row['count'] is not None]
                 if not group_rows:
                     return {"groups": [], "pagination": {"offset": offset, "limit": limit, "totalGroups": total_groups, "totalEvents": total_events}, "bounds": index_bounds, "source": "sqlite-index"}
                 group_clauses = []
@@ -271,7 +279,7 @@ class TimelineService:
             if progress and index % 25000 == 0: progress(f"통합 타임라인 · 사용자/부서 반영 {index:,}/{len(output):,}건")
         return finalized
 
-    def search(self, user: str, keyword: str, sources: set[str], offset: int = 0, limit: int = 250) -> dict[str, Any]:
+    def search(self, user: str, keyword: str, sources: set[str], offset: int = 0, limit: int = 100) -> dict[str, Any]:
         invalid = sources - ALL_SOURCES
         if invalid: raise ValueError(f"Unsupported timeline source: {sorted(invalid)}")
         indexed = self._indexed_search(user, keyword, sources, offset, limit)

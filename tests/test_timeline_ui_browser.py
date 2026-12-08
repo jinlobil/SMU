@@ -141,3 +141,35 @@ def test_sensitive_view_filter_preserves_counts_and_never_refetches_rows():
   rules.clear();page.evaluate("window.dispatchEvent(new Event('smu-display-exceptions-changed'))")
   page.locator('.sensitive-table tbody tr').filter(has_text='resume.pdf').wait_for()
   assert page.locator('.sensitive-table tbody tr').count()==3 and len(queries)==initial
+
+
+def test_pending_timeline_search_survives_menu_navigation_without_requery():
+ from urllib.parse import parse_qs,urlparse
+ with timeline_browser() as (page,counts,pending,item):
+  waiting=[]
+  page.route('**/api/timeline?*',lambda route:waiting.append(route))
+  page.locator('.timeline-search input').first.fill('fixture-user')
+  page.locator('.timeline-search input').nth(1).fill('needle')
+  page.locator('.source-filters label').filter(has_text='Detection').click()
+  page.get_by_role('button',name='조회',exact=True).click()
+  page.wait_for_timeout(100)
+  assert len(waiting)==1
+  query=parse_qs(urlparse(waiting[0].request.url).query)
+  assert query['limit']==['100'] and query['user']==['fixture-user'] and query['keyword']==['needle']
+  assert 'Detection' not in query['sources'][0].split(',')
+  page.locator('.sidebar').dispatch_event('mouseenter');page.get_by_role('button',name='Sensitive Files',exact=True).dispatch_event('click')
+  page.get_by_role('heading',name='Sensitive Files',exact=True).wait_for()
+  page.get_by_role('button',name='Timeline',exact=True).dispatch_event('click')
+  assert page.get_by_role('button',name='전체 캐시 검색 중...',exact=True).is_disabled()
+  page.get_by_role('button',name='Sensitive Files',exact=True).dispatch_event('click')
+  waiting[0].fulfill(json={'data':{'groups':[dict(bucket='2026-12-08 10:00',source='File',event='retained',count=7,items=[item(1)])],'pagination':{'totalEvents':7,'totalGroups':121},'source':'sqlite-index'}})
+  page.wait_for_timeout(100)
+  page.get_by_role('button',name='Timeline',exact=True).dispatch_event('click')
+  page.locator('.timeline-card').filter(has_text='retained').wait_for()
+  assert page.locator('.timeline-search input').first.input_value()=='fixture-user'
+  assert page.locator('.timeline-search input').nth(1).input_value()=='needle'
+  assert not page.locator('.source-filters label').filter(has_text='Detection').locator('input').is_checked()
+  assert page.get_by_role('button',name='더 보기 (100개)',exact=True).is_visible()
+  assert page.locator('.timeline-summary').get_by_text('7',exact=True).count()==1
+  assert page.locator('.timeline-summary').get_by_text('121',exact=True).count()==1
+  assert len(waiting)==1 and counts['list']==1

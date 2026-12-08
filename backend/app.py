@@ -1053,7 +1053,7 @@ def get_transfer(kind: str, record_id: str, start: date, end: date) -> dict:
 
 
 @app.get("/api/timeline")
-def search_timeline(user: str = "", keyword: str = "", sources: str = "Detection,XDR,Email,Outbound Mail,File", offset: int = Query(default=0, ge=0), limit: int = Query(default=250, ge=1, le=500)) -> dict:
+def search_timeline(user: str = "", keyword: str = "", sources: str = "Detection,XDR,Email,Outbound Mail,File", offset: int = Query(default=0, ge=0), limit: int = Query(default=100, ge=1, le=100)) -> dict:
     if not user.strip() and not keyword.strip():
         request_id = str(uuid.uuid4()); return error_response(request_id, "TIMELINE_SEARCH_REQUIRED", "User or keyword is required", 400)
     try:
